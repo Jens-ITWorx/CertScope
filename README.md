@@ -2,7 +2,7 @@
 
 Inspect the DNS, TLS and HTTP configuration of a public hostname in one report. Each finding points to the evidence behind it and offers a practical next step.
 
-[Try it locally](#run-locally) · [See the demo](#demo) · [Read the scoring method](docs/SCORING.md)
+[Try it locally](#run-locally) · [See the demo](#demo) · [Read the scoring method](docs/SCORING.md) · [Releases](https://github.com/Jens-ITWorx/CertScope/releases)
 
 ![CertScope report showing the score, evidence coverage and DNS, TLS and HTTP results for the bundled demo](docs/assets/certscope-overview.png)
 
