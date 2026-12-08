@@ -1,0 +1,91 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`golden inspection scenarios > expired certificate: critical, capped and no praise for the certificate 1`] = `
+{
+  "cap": "tls.expired",
+  "categories": {
+    "dns": 100,
+    "http": 100,
+    "tls": 65,
+  },
+  "passed": [
+    "dns.caa_present",
+    "dns.mail_auth_enforced",
+    "http.csp_strong",
+    "http.hsts_strong",
+    "http.https_redirect",
+    "tls.modern_transport",
+  ],
+  "problems": [
+    "tls.expired",
+  ],
+  "score": 49,
+}
+`;
+
+exports[`golden inspection scenarios > healthy host: perfect score and an explained list of passed controls 1`] = `
+{
+  "cap": null,
+  "categories": {
+    "dns": 100,
+    "http": 100,
+    "tls": 100,
+  },
+  "passed": [
+    "dns.caa_present",
+    "dns.mail_auth_enforced",
+    "http.csp_strong",
+    "http.hsts_strong",
+    "http.https_redirect",
+    "tls.modern_transport",
+    "tls.trusted",
+  ],
+  "problems": [],
+  "score": 100,
+}
+`;
+
+exports[`golden inspection scenarios > no HTTPS at all: refused port 443 is critical and caps the score at red 1`] = `
+{
+  "cap": "tls.https_unavailable",
+  "categories": {
+    "dns": 100,
+    "http": 95,
+    "tls": 0,
+  },
+  "passed": [
+    "dns.caa_present",
+    "dns.mail_auth_enforced",
+  ],
+  "problems": [
+    "tls.https_unavailable",
+    "http.redirect",
+    "collector.http_partial",
+  ],
+  "score": 49,
+}
+`;
+
+exports[`golden inspection scenarios > permissive mail and legacy TLS: warnings without a cap 1`] = `
+{
+  "cap": null,
+  "categories": {
+    "dns": 95,
+    "http": 100,
+    "tls": 90,
+  },
+  "passed": [
+    "dns.caa_present",
+    "http.csp_strong",
+    "http.hsts_strong",
+    "http.https_redirect",
+    "tls.trusted",
+  ],
+  "problems": [
+    "tls.legacy_protocol",
+    "dns.spf_permissive",
+    "dns.dmarc_monitor",
+  ],
+  "score": 95,
+}
+`;
