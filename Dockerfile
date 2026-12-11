@@ -35,6 +35,7 @@ ENV CERTSCOPE_BUILD_REVISION=$BUILD_REVISION
 LABEL org.opencontainers.image.revision=$BUILD_REVISION \
   org.opencontainers.image.version=$BUILD_VERSION \
   org.opencontainers.image.title="CertScope" \
+  org.opencontainers.image.licenses="MIT" \
   org.opencontainers.image.description="Explainable DNS, TLS and HTTP posture inspection with hardened SSRF boundaries."
 
 RUN addgroup --system --gid 1001 nodejs \

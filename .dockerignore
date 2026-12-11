@@ -20,4 +20,4 @@ certscope-sbom.cdx.json
 *.log
 *.md
 Dockerfile
-docker-compose.yml
+docker-compose*.yml

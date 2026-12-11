@@ -11,3 +11,13 @@ test-results/
 certscope-sbom.cdx.json
 artifacts/
 .DS_Store
+playwright-report/
+
+# Local assistant and editor files
+AGENTS.md
+CLAUDE.md
+.claude/
+.codex/
+.cursor/
+.vscode/
+.idea/
