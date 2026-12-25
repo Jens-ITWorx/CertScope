@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { collectDns, isAbsentDnsError, parseDmarcRecord, summarizeDmarc, summarizeSpf, type ResolverFactory, type ResolverLike } from "./dns";
+import { collectDns, dmarcParents, isAbsentDnsError, organizationalDmarc, parseDmarcRecord, selectDmarcRecords, summarizeDmarc, summarizeSpf, type ResolverFactory, type ResolverLike } from "./dns";
 
 function codedError(code: string) {
   return Object.assign(new Error(code), { code });
@@ -77,10 +77,45 @@ describe("mail record parsing", () => {
     expect(summarizeSpf(["v=spf1 mx"])).toMatchObject({ status: "incomplete" });
     expect(summarizeSpf(["v=spf1 -all include:_spf.example"])).toMatchObject({ status: "invalid" });
   });
+
+  it("reads SPF modifiers and repeated all mechanisms as receivers do", () => {
+    expect(summarizeSpf(["v=spf1 mx -all exp=explain.example"])).toMatchObject({ status: "hardfail" });
+    expect(summarizeSpf(["v=spf1 +all include:_spf.example"])).toMatchObject({ status: "permissive" });
+    expect(summarizeSpf(["v=spf1 +all -all"])).toMatchObject({ status: "permissive" });
+    expect(summarizeSpf(["v=spf1 all redirect=_spf.example"])).toMatchObject({ status: "permissive" });
+    expect(summarizeSpf(["v=spf1 redirect=_spf.example"], { domain: "_spf.example", records: ["v=spf1 mx -all"] })).toMatchObject({ status: "hardfail", record: "v=spf1 redirect=_spf.example", reason: expect.stringContaining("_spf.example") });
+    expect(summarizeSpf(["v=spf1 redirect=%{d}.example"])).toMatchObject({ status: "incomplete", reason: expect.stringContaining("could not be evaluated") });
+  });
+
+  it("ignores TXT records at _dmarc that are not DMARC records", () => {
+    expect(selectDmarcRecords(["v=spf1 -all", "v=DMARC1; p=reject", "verification=1"])).toEqual(["v=DMARC1; p=reject"]);
+    expect(selectDmarcRecords(["v=spf1 -all"])).toEqual([]);
+    // A mistyped version is still worth reporting when nothing better exists.
+    expect(selectDmarcRecords(["v=DMARC; p=reject"])).toEqual(["v=DMARC; p=reject"]);
+  });
+
+  it("applies the subdomain policy, test mode and the missing p default", () => {
+    expect(summarizeDmarc(["v=DMARC1; p=reject; sp=none"])).toMatchObject({ status: "reject", policy: "reject", subdomainPolicy: "none" });
+    expect(summarizeDmarc(["v=DMARC1; p=reject; sp=none"], { domain: "example.com", inherited: true })).toMatchObject({ status: "monitor", policy: "none", reason: expect.stringContaining("sp=none") });
+    expect(summarizeDmarc(["v=DMARC1; p=reject; t=y"]).status).toBe("quarantine");
+    expect(summarizeDmarc(["v=DMARC1; p=quarantine; t=y"]).status).toBe("monitor");
+    expect(summarizeDmarc(["v=DMARC1; rua=mailto:dmarc@example.com"])).toMatchObject({ status: "monitor", policy: "none" });
+    expect(summarizeDmarc(["v=DMARC1"]).status).toBe("invalid");
+  });
+
+  it("finds the organizational domain with the RFC 9989 tree walk", () => {
+    expect(dmarcParents("mail.shop.example.com")).toEqual(["shop.example.com", "example.com", "com"]);
+    expect(dmarcParents("a.b.c.d.e.f.g.h.i.example.com")).toHaveLength(7);
+    const own = ["v=DMARC1; p=reject"];
+    expect(organizationalDmarc([{ domain: "shop.example.com", records: ["v=DMARC1; p=none"] }, { domain: "example.com", records: own }, { domain: "com", records: [] }])?.domain).toBe("example.com");
+    expect(organizationalDmarc([{ domain: "shop.example.com", records: ["v=DMARC1; p=none; psd=n"] }, { domain: "example.com", records: own }])?.domain).toBe("shop.example.com");
+    expect(organizationalDmarc([{ domain: "example.gov", records: own }, { domain: "gov", records: ["v=DMARC1; p=reject; psd=y"] }])?.domain).toBe("example.gov");
+    expect(organizationalDmarc([{ domain: "example.com", records: [...own, "v=DMARC1; p=none"] }])).toBeNull();
+  });
 });
 
 describe("CAA, MTA-STS, TLS-RPT and SPF lookup evidence", () => {
-  function resolverFor(answers: { txt?: Record<string, string[][] | Error>; caa?: Record<string, Array<Record<string, unknown>> | Error> }): ResolverFactory {
+  function resolverFor(answers: { txt?: Record<string, string[][] | Error>; caa?: Record<string, Array<Record<string, unknown>> | Error>; cname?: string[] | Error }): ResolverFactory {
     const lookup = <T,>(table: Record<string, T | Error> | undefined, name: string, empty: T) => {
       const value = table?.[name];
       if (value instanceof Error) return Promise.reject(value);
@@ -93,9 +128,39 @@ describe("CAA, MTA-STS, TLS-RPT and SPF lookup evidence", () => {
       resolveNs: (async () => ["ns.example.com"]) as ResolverLike["resolveNs"],
       resolveTxt: ((name: string) => lookup(answers.txt, name, [] as string[][])) as unknown as ResolverLike["resolveTxt"],
       resolveCaa: ((name: string) => lookup(answers.caa, name, [] as Array<Record<string, unknown>>)) as unknown as ResolverLike["resolveCaa"],
+      resolveCname: () => answers.cname instanceof Error ? Promise.reject(answers.cname) : Promise.resolve(answers.cname ?? []),
       cancel: () => undefined,
     });
   }
+
+  it("inherits the DMARC policy of the organizational domain", async () => {
+    const inherited = await collectDns("mail.example.com", { resolverFactory: resolverFor({ txt: { "_dmarc.example.com": [["v=DMARC1; p=reject; sp=quarantine"]] } }) });
+    expect(inherited.dmarc).toEqual([]);
+    expect(inherited.dmarcPosture).toMatchObject({ status: "quarantine", domain: "example.com", inherited: true });
+    const own = await collectDns("mail.example.com", { resolverFactory: resolverFor({ txt: { "_dmarc.mail.example.com": [["v=DMARC1; p=none"]], "_dmarc.example.com": [["v=DMARC1; p=reject"]] } }) });
+    expect(own.dmarcPosture).toMatchObject({ status: "monitor", domain: "mail.example.com", inherited: false });
+  });
+
+  it("does not claim a missing DMARC policy when a parent lookup failed", async () => {
+    const result = await collectDns("mail.example.com", { resolverFactory: resolverFor({ txt: { "_dmarc.example.com": codedError("ESERVFAIL") } }) });
+    expect(result._meta.errors.map((error) => error.probe)).toEqual(["DMARC"]);
+    const irrelevant = await collectDns("example.com", { resolverFactory: resolverFor({ txt: { "_dmarc.com": codedError("ESERVFAIL") } }) });
+    expect(irrelevant._meta.errors).toEqual([]);
+  });
+
+  it("follows redirect= to the SPF policy that applies", async () => {
+    const result = await collectDns("example.com", { resolverFactory: resolverFor({ txt: { "example.com": [["v=spf1 redirect=a.example"]], "a.example": [["v=spf1 redirect=b.example"]], "b.example": [["v=spf1 mx ~all"]] } }) });
+    expect(result.spfPosture).toMatchObject({ status: "softfail", record: "v=spf1 redirect=a.example" });
+    expect(result.spfLookups).toMatchObject({ count: 3, complete: true });
+    const loop = await collectDns("example.com", { resolverFactory: resolverFor({ txt: { "example.com": [["v=spf1 redirect=a.example"]], "a.example": [["v=spf1 redirect=a.example"]] } }) });
+    expect(loop.spfPosture.status).toBe("incomplete");
+  });
+
+  it("records the alias target and reports a failed alias lookup", async () => {
+    expect((await collectDns("www.example.com", { resolverFactory: resolverFor({ cname: ["example.com"] }) })).cname).toEqual(["example.com"]);
+    const failed = await collectDns("www.example.com", { resolverFactory: resolverFor({ cname: codedError("ESERVFAIL") }) });
+    expect(failed._meta.errors.map((error) => error.probe)).toEqual(["CNAME"]);
+  });
 
   it("lists the host and its parents as CAA candidates", async () => {
     const { caaCandidates } = await import("./dns");
@@ -106,6 +171,12 @@ describe("CAA, MTA-STS, TLS-RPT and SPF lookup evidence", () => {
   it("finds the inherited CAA policy at the closest parent", async () => {
     const result = await collectDns("www.example.com", { resolverFactory: resolverFor({ caa: { "example.com": [{ critical: 0, issue: "letsencrypt.org" }, { critical: 0, iodef: "mailto:sec@example.com" }] } }) });
     expect(result.caa).toMatchObject({ status: "present", domain: "example.com", issue: ["letsencrypt.org"], iodef: ["mailto:sec@example.com"] });
+  });
+
+  it("reads CAA properties from every Node.js answer shape", async () => {
+    const result = await collectDns("example.com", { resolverFactory: resolverFor({ caa: { "example.com": [{ critical: 0, type: "CAA", issue: "letsencrypt.org" }, { critical: 0, type: "CAA", issuewild: ";" }] } }) });
+    expect(result.caa).toMatchObject({ status: "present", issue: ["letsencrypt.org"], issuewild: [";"] });
+    expect(result.caa.records.map((record) => record.tag)).toEqual(["issue", "issuewild"]);
   });
 
   it("does not claim CAA absence when a closer lookup failed", async () => {

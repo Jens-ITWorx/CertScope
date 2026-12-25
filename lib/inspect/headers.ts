@@ -22,9 +22,15 @@ export type HeaderAggregate = {
   label: string;
 };
 
-function firstHeader(value: HeaderValue) {
+/** One string per header name; repeated headers arrive joined with a comma, as Node and browsers combine them. */
+function combinedHeader(value: HeaderValue) {
   if (Array.isArray(value)) return value.join(", ");
   return typeof value === "string" ? value : null;
+}
+
+/** The comma-separated members of a combined header, trimmed and lowercased. */
+function headerMembers(value: HeaderValue) {
+  return (combinedHeader(value) ?? "").split(",").map((member) => member.trim().toLowerCase()).filter(Boolean);
 }
 
 function directiveMap(value: string) {
@@ -53,11 +59,22 @@ export type HstsPosture = {
   reason: string;
 };
 
+/**
+ * RFC 6797 section 8.1: browsers only process the first of several HSTS
+ * headers. A comma never occurs inside a valid policy, so a part that carries
+ * its own max-age is a repeated header rather than a typo in the first one.
+ */
+function firstHstsHeader(raw: string) {
+  const parts = raw.split(",");
+  return parts.length > 1 && parts.slice(1).every((part) => directiveMap(part).directives.has("max-age")) ? parts[0] : raw;
+}
+
 export function parseHsts(value: HeaderValue): HstsPosture {
-  const raw = firstHeader(value);
-  if (!raw) return { status: "missing", maxAge: null, includeSubDomains: false, preload: false, reason: "Header is missing." };
-  const parsed = directiveMap(raw);
-  const maxAgeRaw = parsed.directives.get("max-age");
+  const raw = combinedHeader(value);
+  if (!raw?.trim()) return { status: "missing", maxAge: null, includeSubDomains: false, preload: false, reason: "Header is missing." };
+  const parsed = directiveMap(firstHstsHeader(raw));
+  // A directive value may be a token or a quoted string (RFC 6797 section 6.1).
+  const maxAgeRaw = parsed.directives.get("max-age")?.replace(/^"(.*)"$/, "$1");
   const maxAge = maxAgeRaw !== null && maxAgeRaw !== undefined && /^\d+$/.test(maxAgeRaw) ? Number(maxAgeRaw) : null;
   const invalid = parsed.invalid || parsed.duplicate.has("max-age") || maxAge === null || !Number.isSafeInteger(maxAge)
     || (parsed.directives.has("includesubdomains") && parsed.directives.get("includesubdomains") !== null)
@@ -82,6 +99,12 @@ export type CspPosture = {
   reason: string;
 };
 
+/** Directives that restrict something. A header without any of these, such as one that only reports, enforces nothing. */
+const CSP_DIRECTIVES = new Set([
+  "default-src", "script-src", "script-src-elem", "script-src-attr", "style-src", "style-src-elem", "style-src-attr", "img-src", "font-src", "connect-src",
+  "media-src", "object-src", "child-src", "frame-src", "worker-src", "manifest-src", "prefetch-src", "fenced-frame-src", "base-uri", "form-action", "frame-ancestors",
+  "navigate-to", "plugin-types", "sandbox", "webrtc", "require-trusted-types-for", "trusted-types", "upgrade-insecure-requests", "block-all-mixed-content",
+]);
 const HIGH_RISK_DIRECTIVES = new Set(["default-src", "script-src", "script-src-elem", "object-src", "base-uri"]);
 const BROAD_SOURCES = new Set(["*", "http:", "https:", "http://*", "https://*"]);
 
@@ -117,62 +140,97 @@ export function effectiveScriptSources(sources: string[]) {
   });
 }
 
-/**
- * Parses one CSP policy. Browser CSP keeps the first occurrence of a duplicate
- * directive, so later duplicates are retained only as configuration evidence.
- */
-export function parseCsp(value: HeaderValue): CspPosture {
-  const raw = firstHeader(value);
-  if (!raw) return { status: "missing", directives: {}, duplicates: [], wildcard: false, unsafeEval: false, unsafeInline: false, frameAncestors: [], reason: "Header is missing." };
+type CspDirectives = Record<string, string[]>;
 
-  const directives: Record<string, string[]> = {};
+/**
+ * Reads one serialized policy the way browsers do: the first occurrence of a
+ * duplicate directive wins, and a directive with a malformed name is dropped
+ * while the rest of the policy stays in force.
+ */
+function parsePolicy(raw: string) {
+  const directives: CspDirectives = {};
   const duplicates = new Set<string>();
-  let malformed = false;
+  let dropped = 0;
   for (const rawDirective of raw.split(";")) {
     const tokens = rawDirective.trim().split(/\s+/).filter(Boolean);
     if (!tokens.length) continue;
     if (!/^[a-z][a-z0-9-]*$/i.test(tokens[0])) {
-      malformed = true;
+      dropped += 1;
       continue;
     }
     const name = tokens.shift()!.toLowerCase();
-    if (name in directives) {
+    if (Object.hasOwn(directives, name)) {
       duplicates.add(name);
       continue;
     }
     directives[name] = tokens.map(normalizeSource);
   }
+  return { directives, duplicates, dropped };
+}
 
-  const effectiveScript = effectiveScriptSources(directives["script-src"] ?? directives["default-src"] ?? []);
-  const effectiveScriptElement = directives["script-src-elem"] ? effectiveScriptSources(directives["script-src-elem"]) : effectiveScript;
-  const unsafeEval = effectiveScript.includes("'unsafe-eval'") || effectiveScriptElement.includes("'unsafe-eval'");
-  const unsafeInline = effectiveScript.includes("'unsafe-inline'") || effectiveScriptElement.includes("'unsafe-inline'");
+/** script-src-elem falls back to script-src and every fetch directive to default-src; base-uri and frame-ancestors never do. */
+function governingSources(directives: CspDirectives, name: string): string[] | undefined {
+  const parent = name.replace(/-(?:elem|attr)$/, "");
+  return directives[name] ?? directives[parent] ?? (parent.endsWith("-src") ? directives["default-src"] : undefined);
+}
+
+/** An empty source list and a lone 'none' both match nothing; 'none' next to other sources is ignored. */
+const blocksEverything = (sources: string[] | undefined) =>
+  sources !== undefined && (sources.length === 0 || (sources.length === 1 && sources[0] === "'none'"));
+
+/**
+ * Grades the policies a browser enforces. Several policies (repeated headers
+ * or a comma-separated value) all apply, so a restriction counts as soon as
+ * one of them sets it and a weakness only when every governing policy has it.
+ */
+export function parseCsp(value: HeaderValue): CspPosture {
+  const raw = combinedHeader(value);
+  if (!raw?.trim()) return { status: "missing", directives: {}, duplicates: [], wildcard: false, unsafeEval: false, unsafeInline: false, frameAncestors: [], reason: "Header is missing." };
+
+  const parsed = raw.split(",").map(parsePolicy);
+  const policies = parsed.map((policy) => policy.directives);
+  const directives: CspDirectives = Object.assign({}, ...[...policies].reverse());
+  const duplicates = [...new Set(parsed.flatMap((policy) => [...policy.duplicates]))];
+  const dropped = parsed.reduce((sum, policy) => sum + policy.dropped, 0);
+  const everyGoverning = (name: string, test: (sources: string[]) => boolean) => {
+    const governing = policies.map((policy) => governingSources(policy, name)).filter((sources) => sources !== undefined);
+    return governing.length > 0 && governing.every(test);
+  };
+
+  const scriptsPermit = (keyword: string) => [...SCRIPT_DIRECTIVES].some((name) =>
+    everyGoverning(name, (sources) => effectiveScriptSources(sources).includes(keyword)));
+  const unsafeEval = scriptsPermit("'unsafe-eval'");
+  const unsafeInline = scriptsPermit("'unsafe-inline'");
   // default-src also governs images, styles and connections, so only explicit
   // script directives have their allowlists reduced for the breadth check.
-  const enforcedSources = (name: string, sources: string[]) =>
-    SCRIPT_DIRECTIVES.has(name) ? effectiveScriptSources(sources) : sources;
-  const broadDirectives = Object.entries(directives).filter(([name, sources]) =>
-    enforcedSources(name, sources).some((source) => sourceIsBroad(source, name)),
-  );
-  const wildcard = broadDirectives.length > 0;
-  const frameAncestors = directives["frame-ancestors"] ?? [];
-  const missingObjectSrc = !directives["object-src"]?.includes("'none'");
-  const missingBaseUri = !directives["base-uri"]?.includes("'self'") && !directives["base-uri"]?.includes("'none'");
-  const weak = wildcard || unsafeEval || unsafeInline || missingObjectSrc || missingBaseUri;
-  const reason = malformed
-    ? "The policy contains malformed directives."
+  const wildcard = Object.keys(directives).some((name) => everyGoverning(name, (sources) =>
+    (SCRIPT_DIRECTIVES.has(name) ? effectiveScriptSources(sources) : sources).some((source) => sourceIsBroad(source, name))));
+  const scriptsUnrestricted = !policies.some((policy) => governingSources(policy, "script-src"));
+  const objectsAllowed = !policies.some((policy) => blocksEverything(governingSources(policy, "object-src")));
+  const missingBaseUri = !policies.some((policy) => blocksEverything(policy["base-uri"]) || policy["base-uri"]?.includes("'self'"));
+  const frameAncestors = policies.flatMap((policy) => policy["frame-ancestors"] ? [policy["frame-ancestors"]] : [])
+    .sort((left, right) => FRAME_STATUS_RANK[gradeFrameAncestors(left).status] - FRAME_STATUS_RANK[gradeFrameAncestors(right).status])[0] ?? [];
+
+  const enforced = Object.keys(directives).some((name) => CSP_DIRECTIVES.has(name));
+  const weakness = scriptsUnrestricted
+    ? "Scripts are not restricted: neither script-src nor default-src is set."
     : unsafeEval
       ? "The effective script policy permits unsafe-eval."
       : unsafeInline
         ? "The effective script policy permits unsafe-inline."
         : wildcard
           ? "A high-impact directive permits broad sources."
-          : missingObjectSrc
-            ? "object-src 'none' is missing."
+          : objectsAllowed
+            ? "Plugins are not blocked: set object-src 'none' (or default-src 'none')."
             : missingBaseUri
               ? "base-uri 'self' or 'none' is missing."
-              : "Restrictive policy observed.";
-  return { status: malformed ? "invalid" : weak ? "weak" : "strong", directives, duplicates: [...duplicates], wildcard, unsafeEval, unsafeInline, frameAncestors, reason };
+              : null;
+  const ignored = dropped ? ` Browsers ignore ${dropped} malformed directive${dropped === 1 ? "" : "s"}.` : "";
+  return {
+    status: !enforced ? "invalid" : weakness ? "weak" : "strong",
+    directives, duplicates, wildcard, unsafeEval, unsafeInline, frameAncestors,
+    reason: (!enforced ? "The header contains no directive that browsers enforce." : weakness ?? "Restrictive policy observed.") + ignored,
+  };
 }
 
 export type ReferrerPolicyPosture = HeaderControlPosture & { effective: string | null };
@@ -182,9 +240,8 @@ const GOOD_REFERRER_POLICIES = new Set(["strict-origin", "strict-origin-when-cro
 const WEAK_REFERRER_POLICIES = new Set(["origin", "origin-when-cross-origin", "no-referrer-when-downgrade", "unsafe-url"]);
 
 export function parseReferrerPolicy(value: HeaderValue): ReferrerPolicyPosture {
-  const raw = firstHeader(value);
-  if (!raw?.trim()) return { id: "referrer-policy", status: "missing", effective: null, reason: "Header is missing." };
-  const policies = raw.split(",").map((policy) => policy.trim().toLowerCase()).filter(Boolean);
+  if (!combinedHeader(value)?.trim()) return { id: "referrer-policy", status: "missing", effective: null, reason: "Header is missing." };
+  const policies = headerMembers(value);
   const recognized = policies.filter((policy) => STRONG_REFERRER_POLICIES.has(policy) || GOOD_REFERRER_POLICIES.has(policy) || WEAK_REFERRER_POLICIES.has(policy));
   const effective = recognized.at(-1) ?? null;
   if (!effective) return { id: "referrer-policy", status: "invalid", effective: null, reason: "No supported Referrer-Policy value was observed." };
@@ -200,9 +257,9 @@ export function referrerPolicyStatus(value: HeaderValue) {
 
 export type FrameProtectionPosture = HeaderControlPosture & { source: "csp" | "x-frame-options" | "none" };
 
-function frameAncestorsPosture(csp: CspPosture): FrameProtectionPosture | null {
-  if (!("frame-ancestors" in csp.directives)) return null;
-  const sources = csp.frameAncestors;
+const FRAME_STATUS_RANK: Record<HeaderControlStatus, number> = { strong: 0, good: 1, weak: 2, invalid: 3, missing: 4, unavailable: 5 };
+
+function gradeFrameAncestors(sources: string[]): FrameProtectionPosture {
   if (!sources.length) return { id: "frame-protection", status: "invalid", source: "csp", reason: "frame-ancestors has no usable source expression." };
   if (sources.includes("*")) return { id: "frame-protection", status: "weak", source: "csp", reason: "frame-ancestors permits every embedding origin." };
   if (sources.some((source) => source === "http:" || source === "https:" || source === "data:" || source === "blob:" || source.includes("*"))) {
@@ -220,9 +277,13 @@ function frameAncestorsPosture(csp: CspPosture): FrameProtectionPosture | null {
 
 export function parseFrameProtection(headers: HeaderMap, parsedCsp?: CspPosture): FrameProtectionPosture {
   const csp = parsedCsp ?? parseCsp(headers["content-security-policy"]);
-  const cspPosture = frameAncestorsPosture(csp);
-  if (cspPosture) return cspPosture;
-  const xFrame = firstHeader(headers["x-frame-options"])?.trim().toLowerCase();
+  if (Object.hasOwn(csp.directives, "frame-ancestors")) return gradeFrameAncestors(csp.frameAncestors);
+  // The HTML standard compares the distinct values of all X-Frame-Options headers.
+  const values = [...new Set(headerMembers(headers["x-frame-options"]))];
+  if (values.length > 1 && values.some((value) => value === "deny" || value === "sameorigin")) {
+    return { id: "frame-protection", status: "good", source: "x-frame-options", reason: "Conflicting X-Frame-Options values make browsers block all framing; send a single value." };
+  }
+  const xFrame = values[0];
   if (xFrame === "deny") return { id: "frame-protection", status: "strong", source: "x-frame-options", reason: "X-Frame-Options: DENY blocks framing." };
   if (xFrame === "sameorigin") return { id: "frame-protection", status: "good", source: "x-frame-options", reason: "X-Frame-Options restricts framing to the same origin." };
   if (xFrame) return { id: "frame-protection", status: "invalid", source: "x-frame-options", reason: "X-Frame-Options has an unsupported value." };
@@ -240,9 +301,9 @@ function hstsControl(hsts: HstsPosture): HeaderControlPosture {
 }
 
 function nosniffControl(value: HeaderValue): HeaderControlPosture {
-  const raw = firstHeader(value);
-  if (!raw?.trim()) return { id: "nosniff", status: "missing", reason: "Header is missing." };
-  return raw.trim().toLowerCase() === "nosniff"
+  if (!combinedHeader(value)?.trim()) return { id: "nosniff", status: "missing", reason: "Header is missing." };
+  // The Fetch standard looks at the first member of a combined header only.
+  return headerMembers(value)[0] === "nosniff"
     ? { id: "nosniff", status: "strong", reason: "The required nosniff value was observed." }
     : { id: "nosniff", status: "invalid", reason: "The header does not use the required nosniff value." };
 }

@@ -23,7 +23,10 @@ test("landing, metadata and favicon present a truthful product entry point", asy
   await expect(page.getByRole("heading", { name: "CertScope", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Inspection security boundary" })).toContainText("Redirects revalidated");
   await expect(page.getByLabel("Public hostname")).toHaveValue("");
-  await expect(page.getByRole("button", { name: "Inspect", exact: true })).toBeDisabled();
+  // An empty field answers with what to do instead of a dead button.
+  await page.getByRole("button", { name: "Inspect", exact: true }).click();
+  await expect(page.getByText("Enter a hostname first")).toBeVisible();
+  await expect(page.getByLabel("Public hostname")).toBeFocused();
   await expect(page.locator("link[rel~='icon']").first()).toHaveAttribute("href", /favicon\.ico/);
   const request = page.request;
   expect((await request.get("/favicon.ico")).status()).toBe(200);
@@ -48,14 +51,15 @@ test("returning home clears the input and preserves browser history", async ({ p
   await expect(hostname).toHaveValue("");
 });
 
-test("demo report is an evidence-led workspace with accessible drawer and exports", async ({ page }) => {
+test("demo report is an evidence-led workspace with inspector and exports", async ({ page }) => {
   await loadDemo(page);
-  await expect(page.locator(".metric-card.overall strong")).toHaveText("98/ 100");
-  await expect(page.locator(".metric-card.overall em")).toContainText("(DNS 100 + TLS 100 + HTTP 94) ÷ 3 = 98 (rounded)");
-  await expect(page.locator(".metric-card")).toHaveCount(4);
+  await expect(page.locator(".rail-overall strong")).toHaveText("98/ 100");
+  await expect(page.locator(".rail-overall em")).toContainText("(DNS 100 + TLS 100 + HTTP 94) ÷ 3 = 98 (rounded)");
+  await expect(page.locator(".rail-category")).toHaveCount(3);
+  await expect(page.getByRole("group", { name: "HTTP 94 of 100, Content-Security-Policy is missing -6" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Re-inspect", exact: true })).toHaveCount(0);
   await page.emulateMedia({ media: "print" });
-  await expect(page.locator(".metric-card.overall strong")).toHaveCSS("color", "rgb(17, 17, 17)");
+  await expect(page.locator(".rail-overall strong")).toHaveCSS("color", "rgb(17, 17, 17)");
   await page.emulateMedia({ media: "screen" });
   await expect(page.getByRole("heading", { name: "CertScope", exact: true })).toHaveCount(0);
   await expect(page.getByText("5 / 5 controls healthy")).toHaveCount(0);
@@ -64,9 +68,12 @@ test("demo report is an evidence-led workspace with accessible drawer and export
 
   const firstFinding = page.getByRole("button", { name: /Open diagnostic details/ }).first();
   await firstFinding.click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  const inspector = page.getByRole("region", { name: "Content-Security-Policy is missing" });
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toContainText("http.httpsChain[].headers.content-security-policy");
+  await expect(inspector).toContainText("Not present");
   await expect(page.getByRole("button", { name: "Close diagnostic details" })).toBeFocused();
-  await expect(page.locator(".report-workspace")).toHaveAttribute("inert", "");
+  await expect(firstFinding).toHaveAttribute("aria-current", "true");
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "View evidence" })).toBeFocused();
   await page.getByRole("button", { name: "View evidence" }).click();
@@ -82,9 +89,10 @@ test("demo report is an evidence-led workspace with accessible drawer and export
   await page.getByRole("button", { name: "Copy JSON" }).click();
   await expect(page.getByRole("status")).toContainText(/Raw JSON copied|Raw JSON ready to copy manually/);
 
-  await page.getByRole("tab", { name: "OVERVIEW", exact: true }).click();
-  await expect(page.locator(".dns-card .summary-row").filter({ hasText: "MX" })).toContainText("10 · mail.portfolio-demo.invalid");
-  await expect(page.locator(".http-card .summary-list > div").filter({ hasText: "Redirects" })).toContainText("1 of 2 responses");
+  await page.getByRole("tab", { name: "Overview", exact: true }).click();
+  await page.locator(".collector-glance > summary").click();
+  await expect(page.locator(".dns-glance .glance-row").filter({ hasText: "MX" })).toContainText("10 · mail.portfolio-demo.invalid");
+  await expect(page.locator(".http-glance .glance-row").filter({ hasText: "Redirects" })).toContainText("1 of 2 responses");
   await page.locator(".report-actions").getByRole("button", { name: "Export", exact: true }).click();
   const jsonDownload = page.waitForEvent("download");
   await page.locator("#desktop-export-options").getByRole("button", { name: "JSON", exact: true }).click();
@@ -103,7 +111,7 @@ test("partial reports distinguish unavailable TLS and independent HTTP responses
   await page.route("**/api/inspect**", (route) => route.fulfill({ json: partial }));
   await page.goto("/?host=partial.example");
   await expect(page.getByText("Provisional posture")).toBeVisible();
-  await expect(page.locator(".metric-card.tls strong")).toHaveText("—");
+  await expect(page.locator(".rail-category.tls strong")).toHaveText("—");
   await page.getByText("How this score was calculated").click();
   await expect(page.getByRole("region", { name: "TLS score calculation" })).not.toContainText("100");
   await page.getByRole("button", { name: /View TLS evidence, score unavailable/ }).click();
@@ -154,7 +162,7 @@ test("findings reset safely on reinspection and structured tabs remain reachable
   await page.goto("/");
   await page.getByLabel("Public hostname").fill("e2e.example");
   await page.getByRole("button", { name: "Inspect", exact: true }).click();
-  await page.getByRole("button", { name: /Old finding/ }).click();
+  await page.getByRole("button", { name: "Open diagnostic details for Old finding" }).click();
   await page.getByRole("button", { name: "Close diagnostic details" }).click();
   await page.getByRole("button", { name: "Re-inspect", exact: true }).click();
   await expect.poll(() => calls).toBe(2);
@@ -171,10 +179,12 @@ test("findings reset safely on reinspection and structured tabs remain reachable
 test("mobile actions are a keyboard-dismissible disclosure with export controls", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await loadDemo(page);
-  const categories = page.locator(".category-score-grid .metric-card");
-  const firstCategory = await categories.first().boundingBox();
-  const lastCategory = await categories.last().boundingBox();
-  expect(firstCategory && lastCategory && Math.abs(firstCategory.y - lastCategory.y)).toBeLessThan(2);
+  // Measure after the one-time entrance animation, not halfway through it.
+  await expect(page.locator(".report-workspace.arriving")).toHaveCount(0);
+  const categories = page.locator(".rail-category");
+  // Every category keeps its name and score on one line above a bar that spans the screen.
+  await expect(categories).toHaveCount(3);
+  for (const track of await page.locator(".ledger-track").all()) expect((await track.boundingBox())?.width).toBe(390);
   const actions = page.getByRole("button", { name: "Actions", exact: true });
   await actions.click();
   await expect(actions).toHaveAttribute("aria-expanded", "true");
@@ -250,10 +260,30 @@ test("API blocks unsafe host inputs while retaining normal error semantics", asy
 });
 
 test("landing and report have no automated accessibility violations", async ({ page }) => {
+  // Six full-page scans; a loaded machine needs more than the default 30 seconds.
+  test.setTimeout(90_000);
   await page.goto("/");
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   await page.getByRole("button", { name: "Load demo" }).click();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("CertScope inspection report for portfolio-demo.invalid");
+  await expect(page.locator(".report-workspace")).toBeVisible();
+  // Contrast is judged on the settled report; mid-entrance text is still fading in.
+  await expect(page.locator(".report-workspace.arriving")).toHaveCount(0);
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  for (const name of ["DNS", "TLS", "HTTP", "Raw"]) {
+    await page.getByRole("tab", { name, exact: true }).click();
+    await page.waitForTimeout(400); // the panel crossfades in
+    expect((await new AxeBuilder({ page }).analyze()).violations, name).toEqual([]);
+  }
+});
+
+test("the TLS tab shows the certificate lifetime and groups facts the report lacks", async ({ page }) => {
+  await loadDemo(page);
+  await page.getByRole("tab", { name: "TLS", exact: true }).click();
+  await expect(page.locator(".validity")).toContainText("83 days left");
+  await expect(page.locator(".validity")).toContainText("Valid to");
+  await expect(page.locator("#tls-connection")).toContainText("Not recorded: Cipher, ALPN, TLS 1.0/1.1");
+  await expect(page.locator("#tls-connection")).not.toContainText("—");
 });
 
 test("landing and report have no horizontal overflow at supported viewports", async ({ page }) => {
@@ -262,11 +292,12 @@ test("landing and report have no horizontal overflow at supported viewports", as
     await page.goto("/");
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), { message: `landing overflow at ${width}px` }).toBe(true);
     await page.getByRole("button", { name: "Load demo" }).click();
+    await expect(page.locator(".report-workspace")).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), { message: `report overflow at ${width}px` }).toBe(true);
     if (width === 320) {
       const raw = await page.getByRole("tab", { name: "Raw" }).boundingBox();
-      const actions = await page.getByRole("button", { name: "Actions", exact: true }).boundingBox();
-      expect(raw && actions && raw.x + raw.width <= actions.x).toBe(true);
+      expect(raw && raw.x + raw.width <= width).toBe(true);
+      await expect(page.getByRole("button", { name: "Actions", exact: true })).toBeVisible();
     }
   }
 });
@@ -324,6 +355,135 @@ test("an inspection can be cancelled and re-inspection summarizes changes", asyn
   const changes = page.getByRole("region", { name: "Changes since previous inspection" });
   await expect(changes).toContainText("Overall +2");
   await expect(changes).toContainText("Resolved:");
+  await page.getByRole("link", { name: "CertScope home" }).click();
+  await page.goBack();
+  await expect(changes).toContainText("Overall +2");
+  expect(calls).toBe(2);
   await page.getByText("How this score was calculated").click();
   await expect(page.getByRole("region", { name: "HTTP score calculation" })).toContainText("100");
+});
+
+test("the workspace is keyboard-driven and the lenses, ledger and inspector agree", async ({ page }) => {
+  await loadDemo(page);
+  const lenses = page.getByRole("group", { name: "Filter findings", exact: true });
+  await expect(lenses.getByRole("button", { name: /^All/ })).toContainText("6");
+  await page.getByRole("group", { name: "Filter findings by category" }).getByRole("button", { name: /^HTTP/ }).click();
+  await expect(lenses.getByRole("button", { name: /^All/ })).toContainText("4");
+  await expect(page.locator(".finding-row")).toHaveCount(4);
+  await expect(lenses.getByRole("button", { name: /^Critical/ })).toHaveCount(0);
+  await lenses.getByRole("button", { name: /^Passed/ }).click();
+  await expect(page.locator(".finding-row")).toHaveCount(2);
+  await lenses.getByRole("button", { name: /^All/ }).click();
+
+  await page.getByRole("button", { name: "Inspect Content-Security-Policy is missing, -6 points" }).click();
+  await expect(page.getByRole("region", { name: "Content-Security-Policy is missing" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".finding-inspector")).toHaveCount(0);
+
+  await page.getByRole("heading", { name: "portfolio-demo.invalid", exact: true }).focus();
+  await page.keyboard.press("j");
+  await expect(page.getByRole("region", { name: "Content-Security-Policy is missing" })).toContainText("1 of 4");
+  await page.keyboard.press("j");
+  await expect(page.locator(".finding-row.selected")).toBeFocused();
+  await expect(page.locator(".finding-inspector.open h2")).toHaveText("Server identity is disclosed");
+  await page.keyboard.press("3");
+  await expect(page.getByRole("tab", { name: "TLS", exact: true })).toHaveAttribute("aria-selected", "true");
+
+  const motion = page.getByRole("button", { name: "Motion" });
+  const before = await motion.getAttribute("aria-pressed");
+  await page.keyboard.press("m");
+  await expect(motion).toHaveAttribute("aria-pressed", before === "true" ? "false" : "true");
+  await expect(page.locator("html")).toHaveAttribute("data-motion", before === "true" ? "off" : "on");
+  await page.keyboard.press("p");
+  await expect(page.locator("html")).toHaveAttribute("data-presentation", "on");
+});
+
+test("score, hover and search stay in sync", async ({ page }) => {
+  await loadDemo(page);
+  await expect(page.locator(".ledger-row.overall .ledger-value")).toHaveText("98");
+  await page.locator(".ledger-cut").first().hover();
+  await expect(page.locator(".ledger-readout")).toContainText("Content-Security-Policy");
+  await page.locator(".ledger-track").first().hover();
+  await expect(page.locator(".ledger-readout")).toContainText("DNS");
+  await page.getByRole("searchbox").fill("DMARC");
+  await expect(page.locator(".finding-row")).toHaveCount(1);
+  await page.getByRole("button", { name: /Review action/ }).click();
+  await expect(page.locator(".finding-row.selected")).toContainText("Content-Security-Policy");
+});
+
+test("narrow inspectors keep focus and release the raw report", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await loadDemo(page);
+  await expect(page.locator(".ledger-plot")).toBeVisible();
+  await page.locator(".finding-row").first().click();
+  const panel = page.getByRole("dialog", { name: /Content-Security-Policy/ });
+  await expect(panel).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await expect(panel.getByRole("button", { name: /Next/ })).toBeFocused();
+  await panel.getByRole("button", { name: "Open raw evidence" }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator("#raw-evidence")).toBeVisible();
+  await page.setViewportSize({ width: 768, height: 960 });
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await page.locator(".finding-row").first().click();
+  await expect(panel).toBeVisible();
+  expect(await page.locator(".report-main").evaluate(element => element.clientWidth)).toBeGreaterThan(480);
+});
+
+test("cancelling a direct inspection clears the link and leaves one progress list", async ({ page }) => {
+  let calls = 0;
+  await page.route("**/api/inspect**", () => { calls++; });
+  await page.goto("/?host=cancel.example");
+  await expect.poll(() => calls).toBe(1);
+  await expect(page.locator(".inspection-flow")).toHaveCount(1);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page).toHaveURL("/");
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Load demo" })).toBeVisible();
+  expect(calls).toBe(1);
+});
+
+test("single-key shortcuts can be switched off and stay off", async ({ page }) => {
+  await loadDemo(page);
+  const shortcuts = page.getByRole("button", { name: "Shortcuts", exact: true });
+  await expect(shortcuts).toHaveAttribute("aria-pressed", "true");
+  await shortcuts.click();
+  await expect(shortcuts).toHaveAttribute("aria-pressed", "false");
+  const presentation = await page.locator("html").getAttribute("data-presentation");
+  for (const key of ["p", "3", "j", "?"]) await page.keyboard.press(key);
+  await expect(page.locator("html")).toHaveAttribute("data-presentation", presentation ?? "off");
+  await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".finding-inspector")).toHaveCount(0);
+  await expect(page.locator("#shortcuts-popover")).toBeHidden();
+  // The reference explains why the keys do nothing, and the choice survives a reload.
+  await page.getByRole("button", { name: "Keyboard shortcuts" }).click();
+  await expect(page.locator("#shortcuts-popover")).toContainText("Single-key shortcuts are off");
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Shortcuts", exact: true })).toHaveAttribute("aria-pressed", "false");
+});
+
+test("a perfect score stays inside the open centre of the seal", async ({ page }) => {
+  const perfect = { ...demoInspection, host: "perfect.example", findings: [], score: { overall: 100, uncapped: 100, cap: null, deductions: 0, categories: { dns: 100, tls: 100, http: 100 }, provisional: false, unassessed: [] } };
+  await page.route("**/api/inspect**", (route) => route.fulfill({ json: perfect }));
+  for (const viewport of [{ width: 1440, height: 1000 }, { width: 1024, height: 800 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await page.goto("/?host=perfect.example");
+    for (const tab of ["Overview", "DNS"]) {
+      await page.getByRole("tab", { name: tab }).click();
+      await expect(page.locator(".rail-overall strong")).toContainText("100");
+      // The inner ring's weave reaches to 785 of the seal's 4000 units from the centre.
+      const reach = await page.locator(".rail-overall .seal").evaluate((seal) => {
+        const box = seal.getBoundingClientRect();
+        const strong = seal.querySelector("strong")!;
+        const range = document.createRange();
+        range.selectNode(strong.firstChild!);
+        const text = range.getBoundingClientRect();
+        const digits = parseFloat(getComputedStyle(strong).fontSize) * 0.72;
+        const x = Math.max(Math.abs(text.left - (box.left + box.width / 2)), Math.abs(text.right - (box.left + box.width / 2)));
+        const y = Math.abs((text.top + text.bottom) / 2 - (box.top + box.height / 2)) + digits / 2;
+        return Math.hypot(x, y) / (box.width * 785 / 4000);
+      });
+      expect(reach, `${tab} at ${viewport.width}px`).toBeLessThan(1);
+    }
+  }
 });

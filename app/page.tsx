@@ -1,16 +1,23 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ReportView } from "./report-view";
+import dynamic from "next/dynamic";
 import { InspectionProgress } from "./components/inspection-progress";
+import { Seal, SealMark } from "./components/seal";
+import { isTypingTarget, usePreferences } from "./components/preferences";
 import { demoInspection } from "@/lib/inspect/demo";
 import { isInspectionResult } from "@/lib/inspect/validation";
 import { hostFromUserInput } from "@/lib/inspect/host-input";
+import { buildReportModel } from "@/lib/inspect/report-model";
 import { readReportLocation, reportPath, type ReportLocation } from "@/lib/inspect/report-location";
 import type { InspectionResult } from "@/lib/inspect/types";
 import { CERTSCOPE_VERSION } from "@/lib/version";
 import "./landing.css";
+
+const ReportView = dynamic(() => import("./report-view").then(module => module.ReportView), {
+  loading: () => <p role="status" className="inspection-progress">Opening report…</p>,
+});
 
 type ReportSource = "demo" | "live";
 /** `previous` is the prior live report for the same host, kept only in memory for comparison. */
@@ -21,36 +28,21 @@ type RequestState =
   | { status: "error"; requestedHost: string; message: string };
 type Navigation = "push" | "replace" | "none";
 
-function ShieldLogo() {
-  return <svg viewBox="0 0 32 36" aria-hidden="true"><path d="M16 1.5 29 6v10.2c0 8.2-5.3 14.7-13 18.3C8.3 30.9 3 24.4 3 16.2V6L16 1.5Z" fill="currentColor" opacity=".95"/><path d="m10.3 17.6 3.6 3.7 7.8-9" fill="none" stroke="#06111f" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/></svg>;
-}
-function SearchIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" strokeWidth="2"/><path d="m16 16 4 4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg>;
-}
-function CheckIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.2 4.2L19.5 6.5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"/></svg>;
-}
-function ArrowIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13m-5-5 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg>;
-}
-
-const capabilities = [
-  { label: "DNS", title: "Name resolution", detail: "Review address records, mail routing, SPF and DMARC policy.", icon: <path d="M4 16h5v5H4zM15 16h5v5h-5zM9.5 3h5v5h-5zM12 8v4m-5.5 4v-4h11v4" /> },
-  { label: "TLS", title: "Certificate trust", detail: "Check the certificate chain, hostname match, expiry and negotiated protocol.", icon: <><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></> },
-  { label: "HTTP", title: "Web response", detail: "Follow redirects and inspect the final response for browser security headers.", icon: <><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20m-16 5 2 2-2 2m4-2h5"/></> },
-];
-const securityBoundaries = ["Public hosts only", "Ports 80 / 443", "Redirects revalidated", "Bounded deadlines", "No scan history"];
 const unavailableMessage = "Inspection service is temporarily unavailable. Try again shortly.";
+const demoModel = buildReportModel(demoInspection);
 
 export default function Home() {
   const [host, setHost] = useState("");
+  const [hostMissing, setHostMissing] = useState(false);
   const [report, setReport] = useState<ActiveReport | null>(null);
   const [request, setRequest] = useState<RequestState>({ status: "idle" });
   const loading = request.status === "loading";
   const abortRef = useRef<AbortController | null>(null);
   const reportRef = useRef<ActiveReport | null>(null);
-  /** Results seen in this tab, so back/forward never re-probes a host. */
-  const cacheRef = useRef(new Map<string, InspectionResult>());
+  /** Keep the most recent 20 hosts and their comparisons for history navigation. */
+  const cacheRef = useRef(new Map<string, ActiveReport>());
+  const { preferences, toggleMotion, togglePresentation, toggleShortcuts } = usePreferences();
+  const posture = useMemo(() => report ? buildReportModel(report.result).posture : "idle", [report]);
   useEffect(() => { reportRef.current = report; }, [report]);
 
   const navigate = useCallback((location: ReportLocation, mode: Navigation) => {
@@ -82,14 +74,19 @@ export default function Home() {
       if (!isInspectionResult(body)) throw new Error("Inspection returned an invalid response");
       const current = reportRef.current;
       const previous = current?.source === "live" && current.result.host === body.host ? current.result : null;
-      cacheRef.current.set(body.host, body);
-      setReport({ result: body, source: "live", previous });
+      const next: ActiveReport = { result: body, source: "live", previous };
+      const cache = cacheRef.current;
+      cache.delete(body.host);
+      cache.set(body.host, next);
+      if (cache.size > 20) cache.delete(cache.keys().next().value!);
+      setReport(next);
       setHost(body.host);
       setRequest({ status: "success" });
       navigate({ kind: "host", host: body.host }, previous ? "replace" : mode);
     } catch (error) {
       if (controller.signal.aborted) return;
-      const message = error instanceof Error ? error.message : unavailableMessage;
+      // fetch() rejects with a TypeError when the service cannot be reached at all.
+      const message = error instanceof TypeError ? "Could not reach the inspection service. Check the connection and try again." : error instanceof Error ? error.message : unavailableMessage;
       setRequest({ status: "error", requestedHost, message });
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -97,6 +94,7 @@ export default function Home() {
   }, [navigate]);
 
   function cancelInspection() {
+    if (!report) navigate({ kind: "none" }, "replace");
     abortRef.current?.abort();
     abortRef.current = null;
     setRequest({ status: "idle" });
@@ -104,6 +102,11 @@ export default function Home() {
 
   function inspect(event: FormEvent) {
     event.preventDefault();
+    if (!hostFromUserInput(host)) {
+      setHostMissing(true);
+      document.getElementById("hostname")?.focus();
+      return;
+    }
     void runInspection(host);
   }
 
@@ -128,7 +131,7 @@ export default function Home() {
       const cached = cacheRef.current.get(location.host);
       if (cached) {
         abortRef.current?.abort();
-        setReport({ result: cached, source: "live", previous: null });
+        setReport(cached);
         setHost(location.host);
         setRequest({ status: "success" });
         return;
@@ -143,12 +146,39 @@ export default function Home() {
     };
   }, [loadDemo, runInspection]);
 
-  const demoWarning = demoInspection.findings.find((finding) => finding.severity === "warning") ?? demoInspection.findings[0];
+  // Global shortcuts: M motion, P presentation, / focuses the hostname field.
+  useEffect(() => {
+    if (!preferences.shortcuts) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('.finding-inspector[aria-modal="true"]') || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || isTypingTarget(event.target)) return;
+      if (event.key === "m" || event.key === "M") toggleMotion();
+      else if (event.key === "p" || event.key === "P") togglePresentation();
+      else if (event.key === "/") {
+        const field = document.getElementById("hostname") ?? document.getElementById("workspace-hostname");
+        if (field) {
+          event.preventDefault();
+          field.focus();
+        } else {
+          const opener = document.querySelector<HTMLButtonElement>(".report-actions .inspect-another-btn");
+          if (opener && opener.offsetParent) {
+            event.preventDefault();
+            opener.click();
+          }
+        }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [preferences.shortcuts, toggleMotion, togglePresentation]);
+
+  const demoWarning = demoModel.findings.find((finding) => finding.severity === "warning") ?? demoModel.findings[0];
+  // The hero seal follows the field: a name shows its own blank weave before anything is known about it.
+  const sealHost = useDeferredValue(request.status === "loading" ? request.requestedHost : hostFromUserInput(host).toLowerCase());
   const landingError = request.status === "error" ? request.message : "";
 
-  return <div className="cert-app-shell">
+  return <div className="cert-app-shell" data-posture={posture} data-activity={loading ? "inspecting" : "idle"} data-view={report ? "report" : "landing"}>
     <header className="app-topbar">
-      <Link href="/" prefetch={false} className="brand-lockup inspector-brand" aria-label="CertScope home" onClick={(event) => {
+      <Link href="/" prefetch={false} className="brand-lockup" aria-label="CertScope home" onClick={(event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
         cancelInspection();
@@ -159,73 +189,63 @@ export default function Home() {
           window.scrollTo(0, 0);
           document.getElementById("hostname")?.focus({ preventScroll: true });
         });
-      }}><span className="brand-mark"><ShieldLogo /></span>{report
-        ? <span className="inspector-wordmark">CertScope</span>
-        : <h1 className="inspector-wordmark">CertScope</h1>}</Link>
-      <div className="product-context inspector-context">Domain posture inspector</div>
-      <div className="topbar-right"><span className="version-chip">v{CERTSCOPE_VERSION}</span><a className="repo-link" href="https://github.com/Jens-ITWorx/CertScope" target="_blank" rel="noreferrer">Public source</a></div>
+      }}><span className="brand-mark"><SealMark /></span>{report
+        ? <span className="brand-wordmark">CertScope</span>
+        : <h1 className="brand-wordmark">CertScope</h1>}</Link>
     </header>
 
     <main className="cert-main">
       {report && request.status === "loading" && <InspectionProgress key={request.startedAt} host={request.requestedHost} startedAt={request.startedAt} onCancel={cancelInspection} compact />}
+      {report && <h1 className="sr-only">CertScope inspection report for {report.result.host}</h1>}
       {report ? <ReportView key={report.result.host + report.result.inspectedAt + report.source}
         result={report.result}
         previous={report.previous}
         source={report.source}
+        shortcuts={preferences.shortcuts}
         isLoading={loading}
-        requestedHost={request.status === "loading" ? request.requestedHost : null}
         requestError={request.status === "error" ? request : null}
         onReinspect={(currentHost) => void runInspection(currentHost, "replace")}
         onInspectAnother={(nextHost) => void runInspection(nextHost)}
       /> : <div className="inspector-landing">
-        <section className="inspection-desk" aria-labelledby="certscope-title">
-          <div className="inspection-intro">
-            <h2 id="certscope-title" className="inspection-purpose">Inspect a domain’s public posture.</h2>
-            <p className="inspection-description">Trace every score deduction to the DNS record, certificate or HTTP response behind it.</p>
-            <form onSubmit={inspect} className="inspection-form" aria-label="Inspect a hostname">
-              <label htmlFor="hostname">Public hostname</label>
-              <div className="inspection-input-row">
-                <input id="hostname" value={host} onChange={(event) => setHost(event.target.value)} placeholder="example.com" autoComplete="off" autoCapitalize="none" spellCheck={false} inputMode="url" aria-describedby="hostname-help" />
-                <button type="submit" disabled={loading || !host.trim()}><SearchIcon />{loading ? "Inspecting…" : "Inspect"}</button>
-              </div>
-              <p id="hostname-help">You can also paste a URL. Only its hostname is inspected.</p>
-              <div className="inspection-examples" aria-label="Example hostnames"><span>Try</span>{["example.com", "github.com", "cloudflare.com"].map((example) => <button type="button" key={example} disabled={loading} onClick={() => {
-                setHost(example);
-                document.getElementById("hostname")?.focus();
-              }} aria-label={"Use " + example}>{example}</button>)}</div>
-              {landingError && <div className="error-banner" role="alert"><strong>Inspection unavailable</strong><span>{landingError}</span></div>}
-            </form>
-            {request.status === "loading" && <InspectionProgress key={request.startedAt} host={request.requestedHost} startedAt={request.startedAt} onCancel={cancelInspection} compact />}
+        <form onSubmit={inspect} className="inspection-form" aria-labelledby="certscope-title">
+          <h2 id="certscope-title" className="landing-title">See where a domain&rsquo;s security holds, and where it breaks.</h2>
+          <label htmlFor="hostname">Public hostname</label>
+          <input id="hostname" style={{ "--len": Math.max(11, host.length) } as React.CSSProperties} value={host} onChange={(event) => { setHost(event.target.value); setHostMissing(false); }} placeholder="example.com" autoComplete="off" autoCapitalize="none" spellCheck={false} inputMode="url" aria-describedby="hostname-help" aria-invalid={hostMissing || undefined} />
+          <div className="inspection-go">
+            <button type="submit" className="primary-button" disabled={loading}>{loading ? "Inspecting…" : "Inspect"}</button>
+            {!loading && <p className="inspection-examples">or try {["example.com", "github.com", "cloudflare.com"].map((example, index) => <span key={example}>{index > 0 && ", "}<button type="button" onClick={() => {
+              setHost(example);
+              setHostMissing(false);
+              document.getElementById("hostname")?.focus();
+            }} aria-label={"Use " + example}>{example}</button></span>)}</p>}
           </div>
-          <section className="sample-console" aria-labelledby="sample-title">
-            <header className="sample-header"><h2 id="sample-title">Demo report</h2><span>Offline fixture</span></header>
-            <div className="sample-body">
-              <p className="sample-host">{demoInspection.host}</p>
-              <div className="sample-readout">
-                <div className="sample-score"><span>Overall score</span><strong>{demoInspection.score.overall}</strong><small>out of 100</small></div>
-                <dl className="sample-categories">
-                  {(["dns", "tls", "http"] as const).map((category) => <div key={category}>
-                    <dt>{category.toUpperCase()}</dt>
-                    <dd><span>{demoInspection.score.categories[category]}</span><meter aria-hidden="true" min="0" max="100" value={demoInspection.score.categories[category]}/></dd>
-                  </div>)}
-                </dl>
-              </div>
-              <div className="sample-finding"><span aria-hidden="true">!</span><div><strong>{demoWarning.title}</strong><p>{demoWarning.summary}</p></div></div>
-            </div>
-            <button type="button" className="sample-open" onClick={() => loadDemo()} disabled={loading}>Load demo <ArrowIcon /></button>
-          </section>
-        </section>
-        <section className="inspection-scope" aria-labelledby="capabilities-title">
-          <h2 id="capabilities-title">What gets checked</h2>
-          <div className="scope-grid">{capabilities.map((capability) => <article className="scope-card" key={capability.label}>
-            <div className="scope-protocol"><svg viewBox="0 0 24 24" aria-hidden="true">{capability.icon}</svg>{capability.label}</div>
-            <h3>{capability.title}</h3><p>{capability.detail}</p>
-          </article>)}</div>
-        </section>
-        <section className="inspection-boundary" aria-label="Inspection security boundary">
-          <h2>Inspection safeguards</h2><ul>{securityBoundaries.map((boundary) => <li key={boundary}><CheckIcon />{boundary}</li>)}</ul>
+          <p id="hostname-help" role={hostMissing ? "alert" : undefined} className={hostMissing ? "missing" : undefined}>{hostMissing ? "Enter a hostname first, such as example.com." : "DNS, certificate and HTTP checks in one report. A pasted URL is reduced to its hostname."}</p>
+          {landingError && <div className="error-banner" role="alert"><strong>Inspection unavailable</strong><span>{landingError}</span></div>}
+        </form>
+        {request.status === "loading" && <InspectionProgress key={request.startedAt} host={request.requestedHost} startedAt={request.startedAt} onCancel={cancelInspection} />}
+        <section className="hero-seal" aria-labelledby="sample-title">
+          {sealHost
+            ? <Seal legend host={sealHost} model={null} working={loading}><span className="seal-state">{loading ? "Inspecting" : "Not inspected"}</span></Seal>
+            : <Seal legend host={demoInspection.host} model={demoModel}><strong className="seal-score">{demoModel.overall.value}</strong></Seal>}
+          {!loading && <div className="seal-caption">
+            <h2 id="sample-title">{sealHost ? `The seal of ${sealHost}` : "The seal of the demo report"}</h2>
+            <p>{sealHost
+              ? "Every name has its own weave. An inspection shows which parts of it hold."
+              : `${demoWarning.title}, so the ${demoWarning.category.toUpperCase()} ring is open by ${Math.abs(demoWarning.scoreImpact)} points.`}</p>
+            <button type="button" className="text-button" onClick={() => loadDemo()}>Load demo report</button>
+          </div>}
+          {loading && <h2 id="sample-title" className="sr-only">Inspecting {sealHost}</h2>}
         </section>
       </div>}
     </main>
+    <footer className="app-footer">
+      <p role="region" aria-label="Inspection security boundary">Public hosts only, on ports 80 and 443. Redirects revalidated, deadlines bounded, no scan history.</p>
+      <div className="app-settings">
+        <button type="button" className="mode-toggle" aria-pressed={preferences.motion} onClick={toggleMotion} title="Turn animation on or off (M)">Motion</button>
+        <button type="button" className="mode-toggle" aria-pressed={preferences.presentation} onClick={togglePresentation} title="High contrast with larger type (P)">Presentation</button>
+        <button type="button" className="mode-toggle" aria-pressed={preferences.shortcuts} onClick={toggleShortcuts} title="Turn single-key shortcuts on or off">Shortcuts</button>
+        <a className="repo-link" href="https://github.com/Jens-ITWorx/CertScope" target="_blank" rel="noreferrer">Source, v{CERTSCOPE_VERSION}</a>
+      </div>
+    </footer>
   </div>;
 }

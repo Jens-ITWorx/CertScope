@@ -80,5 +80,6 @@ export async function inspectHost(rawHost: string, options: InspectOptions = {})
   const http = httpTimed.value;
   const findings = evaluateDiagnostics(dns, tls, http);
   const timings = { dnsMs, tlsMs: tlsTimed.ms, httpMs: httpTimed.ms, totalMs: Date.now() - started };
-  return { host, inspectedAt: new Date().toISOString(), addresses, completeness: buildCompleteness(dns, tls, http), dns, tls, http, findings, score: score(findings), timings };
+  const completeness = buildCompleteness(dns, tls, http);
+  return { host, inspectedAt: new Date().toISOString(), addresses, completeness, dns, tls, http, findings, score: score(findings, completeness.collectors), timings };
 }

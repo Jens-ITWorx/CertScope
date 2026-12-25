@@ -39,12 +39,17 @@ describe("seeded fuzzing of header parsers", () => {
   it("CSP never throws and a strong verdict is never contradicted", () => {
     const { pick, list } = generator(1);
     for (let run = 0; run < RUNS; run++) {
-      const policy = list(() => [pick(CSP_DIRECTIVES), ...list(() => pick(CSP_TOKENS), 5)].join(" "), 6).join(pick([";", "; ", ";;", " ; "]));
+      const policy = list(() => [pick(CSP_DIRECTIVES), ...list(() => pick(CSP_TOKENS), 5)].join(" "), 6).join(pick([";", "; ", ";;", " ; ", ", "]));
       const csp = parseCsp(policy);
       expect(["missing", "invalid", "weak", "strong"]).toContain(csp.status);
       if (csp.status === "strong") {
         expect(csp.unsafeInline || csp.unsafeEval || csp.wildcard).toBe(false);
-        expect(csp.directives["object-src"]).toContain("'none'");
+        // Plugins are blocked by object-src or by its default-src fallback, and scripts are always governed.
+        expect([csp.directives["object-src"], csp.directives["default-src"]].some((sources) => sources && sources.every((source) => source === "'none'"))).toBe(true);
+        expect(csp.directives["script-src"] ?? csp.directives["default-src"]).toBeDefined();
+      }
+      if (csp.status === "invalid") {
+        expect(csp.directives["default-src"] ?? csp.directives["script-src"] ?? csp.directives["object-src"]).toBeUndefined();
       }
     }
   });
@@ -83,7 +88,7 @@ describe("seeded fuzzing of header parsers", () => {
 describe("seeded fuzzing of DNS parsers", () => {
   it("SPF summaries are internally consistent", () => {
     const { pick, list } = generator(5);
-    const terms = ["ip4:192.0.2.1", "include:x.example", "a", "mx", "-all", "~all", "?all", "+all", "all", "redirect=y.example", "exists:%{i}.z", "-ALL", ""];
+    const terms = ["ip4:192.0.2.1", "include:x.example", "a", "mx", "-all", "~all", "?all", "+all", "all", "redirect=y.example", "exists:%{i}.z", "-ALL", "exp=why.example", "redirect=%{d}.example", ""];
     for (let run = 0; run < RUNS; run++) {
       const records = list(() => ["v=spf1", ...list(() => pick(terms), 6)].join(" "), 3);
       const spf = summarizeSpf(records);
@@ -94,7 +99,7 @@ describe("seeded fuzzing of DNS parsers", () => {
 
   it("DMARC parsing never throws and a valid record has a sane pct", () => {
     const { pick, list, int } = generator(6);
-    const tags = () => pick(["v=DMARC1", "p=reject", "p=none", "p=bogus", "pct=" + int(200), "pct=x", "rua=mailto:a@b", "sp=quarantine", "=", "v", ""]);
+    const tags = () => pick(["v=DMARC1", "p=reject", "p=none", "p=bogus", "pct=" + int(200), "pct=x", "rua=mailto:a@b", "sp=quarantine", "sp=none", "t=y", "psd=n", "=", "v", ""]);
     for (let run = 0; run < RUNS; run++) {
       const parsed = parseDmarcRecord(list(tags, 6).join(pick([";", "; ", ";;"])));
       if (parsed.valid) expect(parsed.pct !== null && parsed.pct >= 0 && parsed.pct <= 100).toBe(true);

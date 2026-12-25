@@ -1,4 +1,4 @@
-ARG NODE_BASE_IMAGE=node:22.23.2-alpine3.24@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32
+ARG NODE_BASE_IMAGE=node:22.24.0-alpine3.24@sha256:c61d3350ca158f233d0089b94230c2225bbad04cf25d7c7b9f7dd1a113ff8a75
 
 FROM ${NODE_BASE_IMAGE} AS deps
 WORKDIR /app
@@ -6,24 +6,30 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
-FROM ${NODE_BASE_IMAGE} AS build
-WORKDIR /app
+# Continue from the installed dependencies: copying node_modules between stages
+# takes minutes on a busy CI host.
+FROM deps AS build
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 
-COPY --from=deps /app/node_modules ./node_modules
-COPY package.json package-lock.json next.config.ts proxy.ts tsconfig.json next-env.d.ts ./
+COPY Dockerfile package.json package-lock.json next.config.ts proxy.ts tsconfig.json next-env.d.ts ./
 COPY app ./app
 COPY lib ./lib
 COPY public ./public
+
+# A fingerprint of the sources in this image. CI recomputes it from the
+# checkout, because a runner may silently reuse an image from an older commit.
+# Tests are left out here too: .dockerignore does not apply to a build from a tar.
+RUN find Dockerfile package.json package-lock.json next.config.ts proxy.ts app lib public -type f ! -name '*.test.ts' \
+  | LC_ALL=C sort | xargs sha256sum | sha256sum > source.sha256
 
 RUN npm run build
 
 FROM ${NODE_BASE_IMAGE} AS runner
 WORKDIR /app
 
-ARG BUILD_VERSION=1.1.2
+ARG BUILD_VERSION=local
 ARG BUILD_REVISION=local
 
 ENV NODE_ENV=production
@@ -51,6 +57,7 @@ RUN apk upgrade --no-cache \
 COPY --from=build --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=build --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=build --chown=nextjs:nodejs /app/public ./public
+COPY --from=build --chown=nextjs:nodejs /app/source.sha256 ./source.sha256
 
 USER nextjs
 

@@ -1,3 +1,4 @@
+import { isIPv6 } from "node:net";
 import tls from "node:tls";
 import { createDeadline, InspectionAbortedError, onAbort, remainingMs, throwIfAborted, timeoutError } from "./deadline";
 import { validateResolvedAddresses } from "./policy";
@@ -29,7 +30,8 @@ const REFUSED_CODE = "ECONNREFUSED";
  * nothing about the target, so they neither prove nor disprove refusal.
  */
 const LOCAL_PATH_CODES = new Set(["ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL"]);
-
+/** How a server that lacks TLS 1.2 and 1.3 turns down a modern handshake: an alert, an old ServerHello or a reset. */
+const HANDSHAKE_REJECTION = /^(?:ERR_SSL_\w+|EPROTO|ECONNRESET)$/;
 
 function failure(message: string, attempts: TlsAttempt[], refused: boolean): TlsEvidence {
   const errors: TlsError[] = [{ probe: "TLS", message }];
@@ -223,6 +225,29 @@ function collectTlsCandidate(host: string, address: string, deadline: number, co
   });
 }
 
+/**
+ * A reset during the handshake is often a passing hiccup at a busy edge or
+ * middlebox. One more try on the same address, while the budget allows,
+ * keeps it from deciding the whole collector.
+ */
+async function collectWithRetry(host: string, address: string, deadline: number, connect: TlsConnector, now: number, signal?: AbortSignal) {
+  try {
+    return await collectTlsCandidate(host, address, deadline, connect, now, signal);
+  } catch (error) {
+    if (error instanceof InspectionAbortedError || errorCode(error) !== "ECONNRESET" || remainingMs(deadline) < 1_000) throw error;
+    return collectTlsCandidate(host, address, deadline, connect, now, signal);
+  }
+}
+
+/**
+ * An IPv6 address the inspector has no route to says nothing about the host:
+ * an IPv4-only inspector would otherwise mark every dual-stack site partial.
+ * The endpoint stays in the evidence with its error code.
+ */
+function inspectorHasNoRoute(endpoint: { address: string; code?: string | null }) {
+  return isIPv6(endpoint.address) && LOCAL_PATH_CODES.has(endpoint.code ?? "");
+}
+
 export type TlsEndpoint = {
   address: string;
   fingerprint256: string | null;
@@ -247,7 +272,7 @@ function endpointSummary(result: TlsEvidence): TlsEndpoint {
  * inspected. Connection failures here are recorded but never scored.
  */
 async function compareRemainingEndpoints(host: string, primary: TlsEvidence, rest: string[], deadline: number, connect: TlsConnector, now: number, signal?: AbortSignal) {
-  const settled = await Promise.allSettled(rest.map((address) => collectTlsCandidate(host, address, deadline, connect, now, signal)));
+  const settled = await Promise.allSettled(rest.map((address) => collectWithRetry(host, address, deadline, connect, now, signal)));
   throwIfAborted(signal);
   const endpoints: TlsEndpoint[] = [endpointSummary(primary), ...settled.map((outcome, index): TlsEndpoint => outcome.status === "fulfilled"
     ? endpointSummary(outcome.value)
@@ -274,14 +299,14 @@ export async function collectTls(host: string, rawAddresses: string[] | string, 
     throwIfAborted(options.signal);
     if (!remainingMs(deadline)) break;
     try {
-      const primary = await collectTlsCandidate(host, address, deadline, connect, now, options.signal);
+      const primary = await collectWithRetry(host, address, deadline, connect, now, options.signal);
       const [comparison, legacyProtocols] = await Promise.all([
         compareRemainingEndpoints(host, primary, eligible.slice(index + 1), deadline, connect, now, options.signal),
         options.legacyProbe === false ? Promise.resolve(null) : probeLegacyProtocols(host, address, deadline, connect, options.signal),
       ]);
       throwIfAborted(options.signal);
       const endpoints = [...attempts, ...comparison.endpoints];
-      const errors: TlsError[] = endpoints.flatMap((endpoint) => "error" in endpoint
+      const errors: TlsError[] = endpoints.flatMap((endpoint) => "error" in endpoint && !inspectorHasNoRoute(endpoint)
         ? [{ probe: "TLS", message: `${endpoint.address}: ${endpoint.error}` }]
         : []);
       if (eligible.length < addresses.length) {
@@ -297,6 +322,20 @@ export async function collectTls(host: string, rawAddresses: string[] | string, 
     } catch (error) {
       if (error instanceof InspectionAbortedError) throw error;
       attempts.push({ address, error: errorMessage(error), code: errorCode(error) });
+    }
+  }
+
+  // A modern handshake that was turned down at TLS level may mean the server
+  // only speaks TLS 1.0/1.1. That is an observation, not missing evidence.
+  const rejected = attempts.find((attempt) => HANDSHAKE_REJECTION.test(attempt.code ?? ""));
+  if (rejected && options.legacyProbe !== false) {
+    const legacyProtocols = await probeLegacyProtocols(host, rejected.address, deadline, connect, options.signal);
+    throwIfAborted(options.signal);
+    if (legacyProtocols.status === "accepted") {
+      return {
+        address: rejected.address, protocol: legacyProtocols.protocol, attempts, refused: false, legacyOnly: true, legacyProtocols,
+        _meta: { status: "partial", errors: [{ probe: "TLS", message: `${rejected.address}: only a TLS 1.0/1.1 handshake completed, so the certificate was not evaluated.` }] },
+      };
     }
   }
 

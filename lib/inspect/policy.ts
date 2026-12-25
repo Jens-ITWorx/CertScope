@@ -66,7 +66,3 @@ export async function resolvePublicHostDetailed(host: string, deadline = createD
     _meta: { status: errors.length ? "partial" : "ok", partial: errors.length > 0, errors },
   };
 }
-
-export async function resolvePublicHost(host: string) {
-  return (await resolvePublicHostDetailed(host)).addresses;
-}

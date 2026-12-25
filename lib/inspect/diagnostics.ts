@@ -1,4 +1,5 @@
-import { parseDmarcRecord, summarizeSpf } from "./dns";
+import { isSpfRecord, summarizeDmarc, summarizeSpf } from "./dns";
+import { certificateExpiry, certificateLifetimeDays } from "./expiry";
 import { analyzeHeaders, type HeaderMap } from "./headers";
 import type { Finding } from "./types";
 import type { DnsEvidence, HttpEvidence, TlsEvidence } from "./evidence";
@@ -30,7 +31,14 @@ const probeFailed = (value: WithMeta, probe: string) => {
 const finiteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const httpStatus = (value: unknown): value is number => finiteNumber(value) && Number.isInteger(value) && value >= 100 && value <= 599;
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
-const hasMailService = (dns: DnsEvidence) => Array.isArray(dns.mx) && dns.mx.some((record) => {
+/**
+ * An alias (CNAME) has no records of its own: every MX, NS or TXT answer for it
+ * describes the target. Judging the alias by them would report the mail setup
+ * of another name, so rules about "this domain" stay silent.
+ */
+const isAlias = (dns: DnsEvidence) => (Array.isArray(dns.cname) && dns.cname.length > 0) || probeFailed(dns, "CNAME");
+const isZoneApex = (dns: DnsEvidence) => !isAlias(dns) && Array.isArray(dns.ns) && dns.ns.length > 0;
+const hasMailService = (dns: DnsEvidence) => !isAlias(dns) && Array.isArray(dns.mx) && dns.mx.some((record) => {
   if (!isRecord(record)) return false;
   const exchange = record.exchange;
   const normalizedExchange = typeof exchange === "string" ? exchange.trim() : "";
@@ -42,7 +50,25 @@ const hasInvalidMx = (dns: DnsEvidence) => Array.isArray(dns.mx) && dns.mx.some(
   if (!exchange || exchange === ".") return record.priority !== 0;
   return record.priority !== undefined && (!finiteNumber(record.priority) || !Number.isInteger(record.priority) || record.priority < 0 || record.priority > 65_535);
 });
-const isSpfRecord = (value: unknown) => typeof value === "string" && value.trimStart().toLowerCase().startsWith("v=spf1");
+const spfRecords = (dns: DnsEvidence) => Array.isArray(dns.spf) ? dns.spf.filter(isSpfRecord) : [];
+const dmarcRecords = (dns: DnsEvidence) => Array.isArray(dns.dmarc) ? dns.dmarc.filter((value): value is string => typeof value === "string") : [];
+/** The collector's posture knows redirects and inherited records; older or imported evidence only has the records. */
+const spfPosture = (dns: DnsEvidence) => isRecord(dns.spfPosture) && typeof dns.spfPosture.status === "string" ? dns.spfPosture : summarizeSpf(spfRecords(dns));
+const dmarcPosture = (dns: DnsEvidence) => isRecord(dns.dmarcPosture) && typeof dns.dmarcPosture.status === "string" ? dns.dmarcPosture : summarizeDmarc(dmarcRecords(dns));
+/** An inherited policy concerns a host only when that host handles mail itself. */
+const dmarcConcernsHost = (dns: DnsEvidence) => dmarcPosture(dns).inherited !== true || hasMailService(dns);
+const validityLeft = (tls: TlsEvidence) => {
+  const lifetime = certificateLifetimeDays(tls);
+  return tls.daysRemaining + " day(s) of " + (lifetime === null ? "certificate validity" : "the certificate's " + Math.round(lifetime) + "-day lifetime") + " remain";
+};
+const inheritedFrom = (dns: DnsEvidence) => {
+  const posture = dmarcPosture(dns);
+  return posture.inherited === true && typeof posture.domain === "string" ? " The policy is inherited from " + posture.domain + "." : "";
+};
+/** CAA only restricts issuance through an issue property; "issue ;" names no CA at all. */
+const caaIssuers = (dns: DnsEvidence) => isRecord(dns.caa) && Array.isArray(dns.caa.issue)
+  ? dns.caa.issue.map((value) => String(value).trim()).filter((value) => value.split(";")[0].trim() !== "") : [];
+const caaRestricts = (dns: DnsEvidence) => isRecord(dns.caa) && dns.caa.status === "present" && Array.isArray(dns.caa.issue) && dns.caa.issue.length > 0;
 
 const plainHttpResult = (http: HttpEvidence) => {
   const result = http.http;
@@ -67,7 +93,9 @@ const terminalCookies = (http: HttpEvidence) => {
   const terminal = terminalHttpsResult(http);
   return terminal && Array.isArray(terminal.cookies) ? terminal.cookies.filter(isRecord) : [];
 };
-const tlsHasError = (tls: TlsEvidence, code: string) => String(tls.authorizationError ?? "").toUpperCase().includes(code);
+/** The chain reports an expired certificate while the leaf's own dates are known to be fine. */
+const chainCertificateExpired = (tls: TlsEvidence) =>
+  String(tls.authorizationError ?? "").toUpperCase().includes("CERT_HAS_EXPIRED") && finiteNumber(tls.daysRemaining) && tls.daysRemaining >= 0;
 
 export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
@@ -116,24 +144,31 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   },
   {
     id: "tls.verification",
+    // Silent only when a more specific critical rule below explains the same
+    // failure. CERT_HAS_EXPIRED on its own is no such explanation: OpenSSL also
+    // reports it for an expired intermediate behind a perfectly valid leaf.
     evaluate: ({ tls }) => tls.authorized === false &&
       tls.hostnameValid !== false &&
       tls.notYetValid !== true &&
       tls.validityDatesValid !== false &&
-      !(finiteNumber(tls.daysRemaining) && tls.daysRemaining < 0) &&
-      !tlsHasError(tls, "CERT_HAS_EXPIRED") ? {
+      !(finiteNumber(tls.daysRemaining) && tls.daysRemaining < 0) ? {
       id: "tls.verification", category: "tls", severity: "critical",
       title: "TLS trust verification failed",
-      summary: String(tls.authorizationError ?? "The certificate chain could not be verified."),
-      evidence: ["tls.authorized", "tls.authorizationError"],
-      remediation: "Verify the certificate chain and issuer configuration.",
+      summary: chainCertificateExpired(tls)
+        ? "The host certificate itself has not expired, but another certificate in its chain has (CERT_HAS_EXPIRED)."
+        : String(tls.authorizationError ?? "The certificate chain could not be verified."),
+      evidence: ["tls.authorized", "tls.authorizationError", "tls.chain"],
+      remediation: chainCertificateExpired(tls)
+        ? "Replace the expired intermediate certificate: install the chain your CA currently publishes."
+        : "Verify the certificate chain and issuer configuration.",
       scoreImpact: -30,
       } : null,
   },
   {
     id: "tls.validity_dates",
     evaluate: ({ tls }) => metaStatus(tls) !== "failed" && tls.validityDatesValid === false ? {
-      id: "tls.validity_dates", category: "tls", severity: "warning",
+      // An untrusted certificate stays critical, whatever hides the reason.
+      id: "tls.validity_dates", category: "tls", severity: tls.authorized === false ? "critical" : "warning",
       title: "Certificate validity dates are malformed",
       summary: "The peer certificate did not expose a coherent valid-from/valid-to window.",
       evidence: ["tls.validFrom", "tls.validTo", "tls.validityDatesValid"],
@@ -176,22 +211,22 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   },
   {
     id: "tls.expiry_critical",
-    evaluate: ({ tls }) => tls.validityDatesValid !== false && finiteNumber(tls.daysRemaining) && tls.daysRemaining >= 0 && tls.daysRemaining <= 14 ? {
+    evaluate: ({ tls }) => certificateExpiry(tls) === "critical" ? {
       id: "tls.expiry_critical", category: "tls", severity: "critical",
       title: "Certificate expires very soon",
-      summary: "Only " + tls.daysRemaining + " day(s) of certificate validity remain.",
-      evidence: ["tls.daysRemaining", "tls.validTo"],
+      summary: "Only " + validityLeft(tls) + ".",
+      evidence: ["tls.daysRemaining", "tls.validFrom", "tls.validTo"],
       remediation: "Renew and deploy the replacement certificate now.",
       scoreImpact: -15,
     } : null,
   },
   {
     id: "tls.expiry_warning",
-    evaluate: ({ tls }) => tls.validityDatesValid !== false && finiteNumber(tls.daysRemaining) && tls.daysRemaining > 14 && tls.daysRemaining <= 30 ? {
+    evaluate: ({ tls }) => certificateExpiry(tls) === "warning" ? {
       id: "tls.expiry_warning", category: "tls", severity: "warning",
       title: "Certificate expires soon",
-      summary: tls.daysRemaining + " day(s) of certificate validity remain.",
-      evidence: ["tls.daysRemaining", "tls.validTo"],
+      summary: validityLeft(tls) + ". Automatic renewal normally replaces a certificate before this point.",
+      evidence: ["tls.daysRemaining", "tls.validFrom", "tls.validTo"],
       remediation: "Schedule certificate renewal.",
       scoreImpact: -8,
     } : null,
@@ -327,7 +362,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
     id: "http.hsts_weak",
     evaluate: ({ headerPosture }) => {
       const posture = headerPosture?.hsts ?? null;
-      return posture?.status === "weak" || posture?.status === "invalid" ? {
+      return posture?.status === "weak" ? {
         id: "http.hsts_weak", category: "http", severity: "warning",
         title: "HSTS policy is short-lived",
         summary: posture.reason,
@@ -347,6 +382,20 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
         summary: "No CSP header was observed on the final HTTPS response.",
         evidence: ["http.httpsChain[].headers.content-security-policy"],
         remediation: "Deploy a tested CSP appropriate for the application.",
+        scoreImpact: -6,
+      } : null;
+    },
+  },
+  {
+    id: "http.csp_invalid",
+    evaluate: ({ headerPosture }) => {
+      const posture = headerPosture?.csp ?? null;
+      return posture?.status === "invalid" ? {
+        id: "http.csp_invalid", category: "http", severity: "warning",
+        title: "Content-Security-Policy has no effect",
+        summary: posture.reason,
+        evidence: ["http.httpsChain[].headers.content-security-policy"],
+        remediation: "Correct the directive names, then deploy a tested CSP appropriate for the application.",
         scoreImpact: -6,
       } : null;
     },
@@ -469,8 +518,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.spf_missing",
     evaluate: ({ dns }) => {
-      const spf = Array.isArray(dns.spf) ? dns.spf.filter(isSpfRecord) : [];
-      return hasMailService(dns) && !spf.length && !probeFailed(dns, "TXT") ? {
+      return hasMailService(dns) && !spfRecords(dns).length && !probeFailed(dns, "TXT") ? {
         id: "dns.spf_missing", category: "dns", severity: "warning",
         title: "Mail domain has no SPF record",
         summary: "MX records exist but no v=spf1 TXT record was found.",
@@ -483,8 +531,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.spf_multiple",
     evaluate: ({ dns }) => {
-      const spf = Array.isArray(dns.spf) ? dns.spf.filter(isSpfRecord) : [];
-      return spf.length > 1 ? {
+      return !isAlias(dns) && spfRecords(dns).length > 1 ? {
         id: "dns.spf_multiple", category: "dns", severity: "critical",
         title: "Multiple SPF records were found",
         summary: "Multiple v=spf1 records are invalid because receivers cannot combine them reliably.",
@@ -497,12 +544,11 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.spf_permissive",
     evaluate: ({ dns }) => {
-      const spf = Array.isArray(dns.spf) ? dns.spf.filter(isSpfRecord) : [];
-      const posture = summarizeSpf(spf);
-      return posture.status === "permissive" ? {
+      const posture = spfPosture(dns);
+      return !isAlias(dns) && posture.status === "permissive" ? {
         id: "dns.spf_permissive", category: "dns", severity: "warning",
         title: "SPF authorizes every sender",
-        summary: posture.reason,
+        summary: String(posture.reason ?? "The terminal +all mechanism authorizes every sender."),
         evidence: ["dns.spf", "dns.spfPosture"],
         remediation: "Replace +all with a sender policy that ends in -all after validating legitimate sources.",
         scoreImpact: -5,
@@ -512,11 +558,10 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.dmarc_missing",
     evaluate: ({ dns }) => {
-      const dmarc = Array.isArray(dns.dmarc) ? dns.dmarc : [];
-      return hasMailService(dns) && !dmarc.length && !probeFailed(dns, "DMARC") ? {
+      return hasMailService(dns) && !dmarcRecords(dns).length && dmarcPosture(dns).status === "missing" && !probeFailed(dns, "DMARC") ? {
         id: "dns.dmarc_missing", category: "dns", severity: "warning",
         title: "Mail domain has no DMARC record",
-        summary: "MX records exist but no _dmarc TXT record was found.",
+        summary: "MX records exist but neither the host nor its organizational domain publishes a DMARC record.",
         evidence: ["dns.mx", "dns.dmarc"],
         remediation: "Publish a DMARC policy and validate legitimate senders first.",
         scoreImpact: -4,
@@ -526,8 +571,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.dmarc_multiple",
     evaluate: ({ dns }) => {
-      const dmarc = Array.isArray(dns.dmarc) ? dns.dmarc : [];
-      return dmarc.length > 1 ? {
+      return dmarcRecords(dns).length > 1 ? {
         id: "dns.dmarc_multiple", category: "dns", severity: "warning",
         title: "Multiple DMARC records were found",
         summary: "Multiple DMARC records make policy selection ambiguous.",
@@ -540,12 +584,11 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.dmarc_invalid",
     evaluate: ({ dns }) => {
-      const dmarc = Array.isArray(dns.dmarc) ? dns.dmarc.filter((value): value is string => typeof value === "string") : [];
-      return dmarc.length === 1 && !parseDmarcRecord(dmarc[0]).valid ? {
+      return dmarcRecords(dns).length <= 1 && dmarcPosture(dns).status === "invalid" && dmarcConcernsHost(dns) ? {
         id: "dns.dmarc_invalid", category: "dns", severity: "warning",
         title: "DMARC record is invalid",
-        summary: "The DMARC record is malformed or does not contain a supported p= policy.",
-        evidence: ["dns.dmarc"],
+        summary: "The DMARC record is malformed or does not contain a supported p= policy." + inheritedFrom(dns),
+        evidence: ["dns.dmarc", "dns.dmarcPosture"],
         remediation: "Correct the DMARC version, policy and tag syntax.",
         scoreImpact: -6,
       } : null;
@@ -554,14 +597,27 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.dmarc_monitor",
     evaluate: ({ dns }) => {
-      const dmarc = Array.isArray(dns.dmarc) ? dns.dmarc.filter((value): value is string => typeof value === "string") : [];
-      const parsed = dmarc.length === 1 ? parseDmarcRecord(dmarc[0]) : null;
-      return parsed && parsed.valid && (parsed.policy === "none" || parsed.pct === 0) ? {
+      const posture = dmarcPosture(dns);
+      return posture.status === "monitor" && dmarcConcernsHost(dns) ? {
         id: "dns.dmarc_monitor", category: "dns", severity: "info",
         title: "DMARC is not fully enforcing",
-        summary: parsed.policy === "none" ? "DMARC uses p=none, so failing mail is monitored rather than rejected or quarantined." : "DMARC uses pct=0, so the policy applies to no messages.",
-        evidence: ["dns.dmarc"],
+        summary: "Failing mail is not rejected or quarantined: " + String(posture.reason ?? "the policy is not enforced.") + inheritedFrom(dns),
+        evidence: ["dns.dmarc", "dns.dmarcPosture"],
         remediation: "Move to quarantine or reject after validating legitimate senders.",
+        scoreImpact: 0,
+      } : null;
+    },
+  },
+  {
+    id: "dns.dmarc_subdomains",
+    evaluate: ({ dns }) => {
+      const posture = dmarcPosture(dns);
+      return (posture.status === "reject" || posture.status === "quarantine") && posture.inherited !== true && posture.subdomainPolicy === "none" ? {
+        id: "dns.dmarc_subdomains", category: "dns", severity: "info",
+        title: "DMARC does not protect subdomains",
+        summary: "The domain itself enforces p=" + String(posture.policy) + ", but sp=none leaves mail that uses any subdomain unenforced.",
+        evidence: ["dns.dmarc", "dns.dmarcPosture"],
+        remediation: "Remove sp=none or raise it to quarantine or reject once subdomain senders are validated.",
         scoreImpact: 0,
       } : null;
     },
@@ -605,8 +661,20 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
     } : null,
   },
   {
+    id: "tls.legacy_only",
+    evaluate: ({ tls }) => tls.legacyOnly === true ? {
+      id: "tls.legacy_only", category: "tls", severity: "critical",
+      title: "Only obsolete TLS versions are offered",
+      summary: "No TLS 1.2 or 1.3 handshake succeeded, but the server completed one offering only TLS 1.0/1.1"
+        + (typeof tls.legacyProtocols?.protocol === "string" ? " (negotiated " + tls.legacyProtocols.protocol + ")" : "") + ". Current browsers refuse to connect.",
+      evidence: ["tls.legacyOnly", "tls.legacyProtocols"],
+      remediation: "Enable TLS 1.2 and 1.3 on port 443, then disable TLS 1.0 and 1.1.",
+      scoreImpact: -50,
+    } : null,
+  },
+  {
     id: "tls.legacy_protocol",
-    evaluate: ({ tls }) => isRecord(tls.legacyProtocols) && tls.legacyProtocols.status === "accepted" ? {
+    evaluate: ({ tls }) => tls.legacyOnly !== true && isRecord(tls.legacyProtocols) && tls.legacyProtocols.status === "accepted" ? {
       id: "tls.legacy_protocol", category: "tls", severity: "warning",
       title: "Legacy TLS versions are accepted",
       summary: "The server completed a handshake offering only TLS 1.0/1.1" + (typeof tls.legacyProtocols.protocol === "string" ? " (negotiated " + tls.legacyProtocols.protocol + ")." : "."),
@@ -644,10 +712,12 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   },
   {
     id: "dns.caa_missing",
-    evaluate: ({ dns }) => isRecord(dns.caa) && dns.caa.status === "absent" ? {
+    evaluate: ({ dns }) => isRecord(dns.caa) && (dns.caa.status === "absent" || (dns.caa.status === "present" && !caaRestricts(dns))) ? {
       id: "dns.caa_missing", category: "dns", severity: "info",
       title: "No CAA policy restricts certificate issuance",
-      summary: "Neither the host nor its parent domains publish CAA records, so any public CA may issue certificates for it.",
+      summary: dns.caa.status === "absent"
+        ? "Neither the host nor its parent domains publish CAA records, so any public CA may issue certificates for it."
+        : "The CAA records at " + String(dns.caa.domain) + " contain no issue property, so any public CA may still issue certificates for this host.",
       evidence: ["dns.caa"],
       remediation: "Publish CAA issue records for the CAs you use (for example 0 issue \"letsencrypt.org\").",
       scoreImpact: 0,
@@ -696,7 +766,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   },
   {
     id: "dns.dnssec_unsigned",
-    evaluate: ({ dns }) => Array.isArray(dns.ns) && dns.ns.length > 0 && dns.dnssec?.status === "unsigned" ? {
+    evaluate: ({ dns }) => isZoneApex(dns) && dns.dnssec?.status === "unsigned" ? {
       id: "dns.dnssec_unsigned", category: "dns", severity: "info",
       title: "Zone is not DNSSEC-signed",
       summary: "The parent zone publishes no DS record for this zone, so resolvers cannot detect forged DNS answers for it.",
@@ -725,7 +795,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "tls.trusted",
     evaluate: ({ tls }) => metaStatus(tls) !== "failed" && tls.authorized === true && tls.hostnameValid === true && tls.validityDatesValid !== false && tls.notYetValid !== true
-      && finiteNumber(tls.daysRemaining) && tls.daysRemaining > 30 ? {
+      && certificateExpiry(tls) === "ok" ? {
       id: "tls.trusted", category: "tls", severity: "good",
       title: "Certificate is trusted and valid",
       summary: "The primary endpoint’s chain verifies, its certificate matches the hostname and " + tls.daysRemaining + " days of validity remain" + (typeof tls.protocol === "string" ? " (" + tls.protocol + ")." : "."),
@@ -766,7 +836,7 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   },
   {
     id: "dns.dnssec_signed",
-    evaluate: ({ dns }) => Array.isArray(dns.ns) && dns.ns.length > 0 && dns.dnssec?.status === "signed" ? {
+    evaluate: ({ dns }) => isZoneApex(dns) && dns.dnssec?.status === "signed" ? {
       id: "dns.dnssec_signed", category: "dns", severity: "good",
       title: "Zone is DNSSEC-signed",
       summary: "The parent publishes " + dns.dnssec.dsRecords + " DS record(s)" + (dns.dnssec.validated ? " and the resolver validated the chain." : "; the resolver did not report validation."),
@@ -776,10 +846,10 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   },
   {
     id: "dns.caa_present",
-    evaluate: ({ dns }) => isRecord(dns.caa) && dns.caa.status === "present" && Array.isArray(dns.caa.issue) && dns.caa.issue.length ? {
+    evaluate: ({ dns }) => caaRestricts(dns) ? {
       id: "dns.caa_present", category: "dns", severity: "good",
       title: "CAA restricts certificate issuance",
-      summary: "Only " + dns.caa.issue.map(String).join(", ") + " may issue certificates (policy published at " + String(dns.caa.domain) + ").",
+      summary: (caaIssuers(dns).length ? "Only " + caaIssuers(dns).join(", ") + " may issue certificates" : "No public CA may issue certificates") + " (policy published at " + String(dns.caa?.domain) + ").",
       evidence: ["dns.caa"],
       scoreImpact: 0,
     } : null,
@@ -797,12 +867,12 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.mail_auth_enforced",
     evaluate: ({ dns }) => {
-      const spf = summarizeSpf(Array.isArray(dns.spf) ? dns.spf.filter(isSpfRecord) as string[] : []);
-      const dmarc = isRecord(dns.dmarcPosture) ? dns.dmarcPosture.status : null;
+      const spf = spfPosture(dns);
+      const dmarc = dmarcPosture(dns).status;
       return hasMailService(dns) && (spf.status === "hardfail" || spf.status === "softfail") && (dmarc === "reject" || dmarc === "quarantine") ? {
         id: "dns.mail_auth_enforced", category: "dns", severity: "good",
         title: "Mail authentication is enforced",
-        summary: "SPF ends in " + spf.allQualifier + "all and DMARC enforces p=" + String(dmarc) + ".",
+        summary: "SPF ends in " + spf.allQualifier + "all and DMARC enforces " + String(dmarc) + "." + inheritedFrom(dns),
         evidence: ["dns.spfPosture", "dns.dmarcPosture"],
         scoreImpact: 0,
       } : null;
@@ -811,13 +881,10 @@ export const DIAGNOSTIC_RULES: DiagnosticRule[] = [
   {
     id: "dns.no_mail_spoofing",
     evaluate: ({ dns }) => {
-      // Only at a zone apex (NS records present): subdomains usually inherit
-      // DMARC from the organizational domain, which CertScope does not resolve.
-      const apex = Array.isArray(dns.ns) && dns.ns.length > 0;
-      if (!apex || hasMailService(dns) || probeFailed(dns, "MX") || probeFailed(dns, "TXT") || probeFailed(dns, "DMARC")) return null;
-      const spf = summarizeSpf(Array.isArray(dns.spf) ? dns.spf.filter(isSpfRecord) as string[] : []);
-      const dmarc = isRecord(dns.dmarcPosture) ? dns.dmarcPosture.status : null;
-      const protectedDomain = spf.status === "hardfail" && dmarc === "reject";
+      // Only at a zone apex: the advice concerns a domain, not each of its hosts.
+      if (!isZoneApex(dns) || hasMailService(dns) || probeFailed(dns, "MX") || probeFailed(dns, "TXT") || probeFailed(dns, "DMARC")) return null;
+      const dmarc = dmarcPosture(dns);
+      const protectedDomain = spfPosture(dns).status === "hardfail" && dmarc.status === "reject" && (dmarc.subdomainPolicy ?? "reject") === "reject";
       return {
         id: "dns.no_mail_spoofing", category: "dns", severity: protectedDomain ? "good" : "info",
         title: protectedDomain ? "Non-mail domain rejects spoofed mail" : "Non-mail domain can still be spoofed",

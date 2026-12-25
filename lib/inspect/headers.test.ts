@@ -44,6 +44,52 @@ describe("security header parsing", () => {
     expect(parseCsp("default-src https:; script-src 'nonce-abc' 'strict-dynamic'; object-src 'none'; base-uri 'none'").wildcard).toBe(true);
   });
 
+  it("never calls a CSP strong that leaves scripts unrestricted", () => {
+    expect(parseCsp("object-src 'none'; base-uri 'none'")).toMatchObject({ status: "weak", reason: expect.stringContaining("neither script-src nor default-src") });
+    expect(parseCsp("upgrade-insecure-requests").status).toBe("weak");
+    expect(parseCsp("frame-ancestors 'self'").status).toBe("weak");
+  });
+
+  it("accepts default-src as the fallback for plugins but not for base-uri", () => {
+    expect(parseCsp("default-src 'none'; script-src 'self'; base-uri 'none'").status).toBe("strong");
+    expect(parseCsp("default-src 'none'; script-src 'self'; object-src 'self'; base-uri 'none'").reason).toContain("Plugins are not blocked");
+    expect(parseCsp("default-src 'none'; script-src 'self'").reason).toContain("base-uri");
+    expect(parseCsp("default-src 'self'; script-src 'self'; base-uri 'none'").reason).toContain("Plugins are not blocked");
+  });
+
+  it("calls a header without any enforceable directive invalid and drops only malformed parts", () => {
+    expect(parseCsp("script-source 'self'").status).toBe("invalid");
+    expect(parseCsp("report-uri /csp").status).toBe("invalid");
+    expect(parseCsp(";;").status).toBe("invalid");
+    expect(parseCsp("default-src 'self'; 1bad x; object-src 'none'; base-uri 'self'")).toMatchObject({ status: "strong", reason: expect.stringContaining("ignore 1 malformed directive.") });
+    // A stray quote does not hide that the rest of the policy is wide open.
+    expect(parseCsp("default-src *; \"script-src\" 'self'")).toMatchObject({ status: "weak", wildcard: true });
+  });
+
+  it("combines repeated CSP headers as browsers do: every policy applies", () => {
+    const base = "default-src 'self'; object-src 'none'; base-uri 'self'";
+    expect(parseCsp(["default-src *", base])).toMatchObject({ status: "strong", wildcard: false });
+    expect(parseCsp(["frame-ancestors 'none'", base])).toMatchObject({ status: "strong", frameAncestors: ["'none'"] });
+    expect(parseCsp(["script-src 'unsafe-inline'", "script-src 'self' 'unsafe-inline'"])).toMatchObject({ status: "weak", unsafeInline: true });
+    expect(frameProtectionStatus({ "content-security-policy": ["frame-ancestors *", "frame-ancestors 'self'"] })).toBe("strong");
+  });
+
+  it("reads quoted and repeated HSTS values as browsers do", () => {
+    expect(parseHsts('max-age="31536000"; includeSubDomains')).toMatchObject({ status: "strong", maxAge: 31_536_000 });
+    expect(parseHsts('max-age="31536000')).toMatchObject({ status: "invalid" });
+    expect(parseHsts(["max-age=31536000", "max-age=0"])).toMatchObject({ status: "strong", maxAge: 31_536_000 });
+    expect(parseHsts("max-age=0, max-age=31536000").status).toBe("disabled");
+    expect(parseHsts("max-age=31536000, includeSubDomains").status).toBe("invalid");
+  });
+
+  it("accepts identical repeated nosniff and X-Frame-Options headers", () => {
+    expect(isNosniff("nosniff, nosniff")).toBe(true);
+    expect(isNosniff("text/plain, nosniff")).toBe(false);
+    expect(frameProtectionStatus({ "x-frame-options": "SAMEORIGIN, SAMEORIGIN" })).toBe("good");
+    expect(frameProtectionStatus({ "x-frame-options": ["DENY", "deny"] })).toBe("strong");
+    expect(parseFrameProtection({ "x-frame-options": "DENY, SAMEORIGIN" })).toMatchObject({ status: "good", reason: expect.stringContaining("Conflicting") });
+  });
+
   it("keeps only the first duplicate CSP directive as browsers do", () => {
     const csp = parseCsp("default-src 'self'; object-src 'none'; base-uri 'self'; script-src 'self'; script-src 'unsafe-eval'");
     expect(csp.directives["script-src"]).toEqual(["'self'"]);

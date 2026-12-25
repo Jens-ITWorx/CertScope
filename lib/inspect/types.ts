@@ -28,6 +28,10 @@ export interface InspectionScore {
   /** The aggregate loss from a perfect overall score, not the sum of category penalties. */
   deductions: number;
   categories: Record<Category, number>;
+  /** True when at least one collector was partial or failed: the score may be too high. */
+  provisional: boolean;
+  /** Categories without any evidence. Their value of 100 is a starting point, not a result. */
+  unassessed: Category[];
 }
 /** Wall-clock milliseconds per collector; TLS and HTTP run concurrently after DNS. */
 export interface InspectionTimings { dnsMs: number; tlsMs: number; httpMs: number; totalMs: number; }

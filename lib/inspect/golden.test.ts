@@ -16,11 +16,11 @@ import type { InspectionResult } from "./types";
  */
 const NOW = Date.parse("2026-06-01T00:00:00Z");
 
-type Cert = { cn: string; san: string; validTo: string; authorized?: boolean; fingerprint?: string };
+type Cert = { cn: string; san: string; validTo: string; authorized?: boolean; authorizationError?: string; fingerprint?: string };
 type HttpAnswer = { status: number; location?: string; headers?: HeaderMap; cookies?: CookieFlags[] };
 type World = {
   dns: Record<string, { a?: string[]; aaaa?: string[]; mx?: Array<{ exchange: string; priority: number }>; ns?: string[]; txt?: string[]; caa?: Array<Record<string, unknown>> }>;
-  tls?: Record<string, Cert | "refuse">;
+  tls?: Record<string, Cert | "refuse" | "legacy-only">;
   legacy?: boolean;
   http?: Record<string, HttpAnswer | "refuse">;
 };
@@ -54,12 +54,16 @@ function fakes(world: World) {
       return socket as unknown as ReturnType<typeof tls.connect>;
     }
     calls.tls.push(address);
+    if (behaviour === "legacy-only") {
+      queueMicrotask(() => socket.emit("error", Object.assign(new Error("unsupported protocol"), { code: "ERR_SSL_UNSUPPORTED_PROTOCOL" })));
+      return socket as unknown as ReturnType<typeof tls.connect>;
+    }
     if (!behaviour || behaviour === "refuse") {
       queueMicrotask(() => socket.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" })));
       return socket as unknown as ReturnType<typeof tls.connect>;
     }
     socket.authorized = behaviour.authorized ?? true;
-    socket.authorizationError = behaviour.authorized === false ? "UNABLE_TO_VERIFY_LEAF_SIGNATURE" : null;
+    socket.authorizationError = behaviour.authorized === false ? behaviour.authorizationError ?? "UNABLE_TO_VERIFY_LEAF_SIGNATURE" : null;
     socket.alpnProtocol = "h2";
     socket.getProtocol = () => "TLSv1.3";
     socket.getCipher = () => ({ name: "TLS_AES_128_GCM_SHA256", standardName: "TLS_AES_128_GCM_SHA256", version: "TLSv1.3" });
@@ -130,6 +134,26 @@ describe("golden inspection scenarios", () => {
     const result = summary(await inspectHost("golden.example", { testing: fakes(world).testing }));
     expect(result.cap).toBe("tls.expired");
     expect(result.passed).not.toContain("tls.trusted");
+    expect(result).toMatchSnapshot();
+  });
+
+  it("expired intermediate behind a valid leaf: critical and capped, never a perfect score", async () => {
+    const world = healthyWorld();
+    world.tls = { "93.184.215.14": { ...validCert, authorized: false, authorizationError: "CERT_HAS_EXPIRED" } };
+    const result = await inspectHost("golden.example", { testing: fakes(world).testing });
+    expect(result.score.cap?.findingId).toBe("tls.verification");
+    expect(result.findings.find((finding) => finding.id === "tls.verification")?.summary).toContain("another certificate in its chain");
+    expect(summary(result)).toMatchSnapshot();
+  });
+
+  it("TLS 1.0-only server: an observed critical failure, not missing evidence", async () => {
+    const world = healthyWorld();
+    world.legacy = true;
+    world.tls = { "93.184.215.14": "legacy-only" };
+    world.http!["https://golden.example/"] = "refuse";
+    const result = summary(await inspectHost("golden.example", { testing: fakes(world).testing }));
+    expect(result.cap).toBe("tls.legacy_only");
+    expect(result.problems).not.toContain("tls.legacy_protocol");
     expect(result).toMatchSnapshot();
   });
 

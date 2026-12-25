@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { InspectionAbortedError } from "./deadline";
 import { followRedirectChain, requestOnce, validateProbeUrl } from "./http";
 
 const response = (url: string, status: number, location: string | null = null) => ({ url, status, location, headers: {} });
@@ -153,5 +156,75 @@ describe("cookie evidence", () => {
     ]);
     expect(JSON.stringify(flags)).not.toContain("s3cr3t");
     expect(cookieFlags(undefined)).toEqual([]);
+  });
+});
+
+describe("the real HTTP transport", () => {
+  const originalRequest = http.request;
+  const seen: http.RequestOptions[] = [];
+  let server: http.Server;
+  let handler: http.RequestListener;
+
+  /** Sends what CertScope addresses to a public host to a local test server instead, and records it. */
+  beforeEach(async () => {
+    seen.length = 0;
+    server = http.createServer((request, response) => handler(request, response));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    vi.spyOn(http, "request").mockImplementation(((options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) => {
+      seen.push(options);
+      return originalRequest({ ...options, hostname: "127.0.0.1", port }, callback);
+    }) as typeof http.request);
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const probe = (deadline?: number, signal?: AbortSignal) => requestOnce(new URL("http://example.com/start?q=1"), deadline, { signal, resolve: async () => publicResolution(["93.184.215.14"]) });
+
+  it("connects to the validated address, names the host and keeps only headers", async () => {
+    let received: http.IncomingMessage | undefined;
+    handler = (request, response) => {
+      received = request;
+      response.writeHead(301, { location: "https://example.com/", "x-content-type-options": "nosniff", "set-cookie": ["sid=s3cr3t; Secure"], "x-other": "ignored" });
+      response.end("body that is never read");
+    };
+    const hop = await probe();
+    expect(seen).toEqual([expect.objectContaining({ hostname: "93.184.215.14", port: 80, method: "GET", path: "/start?q=1" })]);
+    expect(received?.headers.host).toBe("example.com");
+    expect(received?.headers["user-agent"]).toMatch(/^CertScope\//);
+    expect(hop).toMatchObject({ status: 301, location: "https://example.com/", address: "93.184.215.14", attempts: [], cookies: [{ name: "sid", secure: true }] });
+    expect(hop.headers).toMatchObject({ "x-content-type-options": "nosniff", "strict-transport-security": null });
+    expect(JSON.stringify(hop)).not.toMatch(/s3cr3t|x-other|never read/);
+  });
+
+  it("combines repeated security headers instead of reporting them as invalid", async () => {
+    handler = (_request, response) => {
+      response.setHeader("X-Content-Type-Options", ["nosniff", "nosniff"]);
+      response.setHeader("X-Frame-Options", ["DENY", "DENY"]);
+      response.end();
+    };
+    const posture = (await probe()).headerPosture;
+    expect(posture?.nosniff.status).toBe("strong");
+    expect(posture?.frameProtection.status).toBe("strong");
+  });
+
+  it("gives up on a silent server when the deadline passes", async () => {
+    handler = () => undefined;
+    const hop = await probe(Date.now() + 80);
+    expect(hop).toMatchObject({ attempts: [{ address: "93.184.215.14", error: expect.stringMatching(/timed out/i) }] });
+  });
+
+  it("records a dropped connection as an attempt", async () => {
+    handler = (request) => { request.socket.destroy(); };
+    expect(await probe()).toMatchObject({ error: "HTTP request failed for all resolved addresses.", attempts: [{ address: "93.184.215.14" }] });
+  });
+
+  it("stops at once when the client disconnects", async () => {
+    const controller = new AbortController();
+    handler = () => controller.abort();
+    await expect(probe(undefined, controller.signal)).rejects.toBeInstanceOf(InspectionAbortedError);
+    await expect(probe(undefined, controller.signal)).rejects.toBeInstanceOf(InspectionAbortedError);
   });
 });

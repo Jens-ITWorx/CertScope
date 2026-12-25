@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { analyzeHeaders, parseCsp } from "@/lib/inspect/headers";
-import { contentSecurityPolicy, proxy } from "@/proxy";
+import { config, contentSecurityPolicy, proxy } from "@/proxy";
 import nextConfig from "../next.config";
 
 async function configuredHeaders(path: string) {
@@ -23,6 +23,15 @@ describe("CertScope's own security headers", () => {
     expect(policy).toMatch(/'nonce-[A-Za-z0-9+/=]+' 'strict-dynamic'/);
     expect(policy).not.toBe(second.headers.get("content-security-policy"));
     expect(first.headers.get("x-middleware-request-content-security-policy")).toBe(policy);
+  });
+
+  it("applies the page policy to every page request, whatever headers it carries", () => {
+    expect(config.matcher.every((matcher) => typeof matcher === "string")).toBe(true);
+    const matches = (path: string) => config.matcher.some((source) => new RegExp("^" + source + "$").test(path));
+    expect(matches("/")).toBe(true);
+    expect(matches("/unknown-page")).toBe(true);
+    expect(matches("/_next/static/chunk.js")).toBe(false);
+    expect(matches("/api/inspect")).toBe(false);
   });
 
   it("passes every header control CertScope evaluates", async () => {

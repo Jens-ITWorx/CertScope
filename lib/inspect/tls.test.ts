@@ -249,8 +249,87 @@ describe("legacy protocol, cipher, key and chain evidence", () => {
     expect(result.legacyProtocols).toEqual({ status: "accepted", protocol: "TLSv1" });
   });
 
+  const modernRejected = (code: string, legacy: "accept" | "refuse", probed: string[] = []): TlsConnector => ((options) => {
+    if (options.maxVersion === "TLSv1.1") {
+      probed.push(String(options.host));
+      return connector(legacy)(options);
+    }
+    const socket = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    socket.destroy = () => undefined;
+    queueMicrotask(() => socket.emit("error", Object.assign(new Error(code), { code })));
+    return socket as unknown as ReturnType<typeof tls.connect>;
+  }) as TlsConnector;
+
+  it.each(["ERR_SSL_UNSUPPORTED_PROTOCOL", "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "EPROTO", "ECONNRESET"])("recognizes a legacy-only server behind %s", async (code) => {
+    const result = await collectTls("example.com", ["1.1.1.1"], { connect: modernRejected(code, "accept"), now, deadline: Date.now() + 2_000 });
+    expect(result).toMatchObject({ address: "1.1.1.1", legacyOnly: true, refused: false, protocol: "TLSv1", legacyProtocols: { status: "accepted" }, _meta: { status: "partial" } });
+    expect(result.authorized).toBeUndefined();
+  });
+
+  it("keeps a rejected handshake inconclusive when legacy TLS is refused too", async () => {
+    const result = await collectTls("example.com", ["1.1.1.1"], { connect: modernRejected("ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "refuse"), now, deadline: Date.now() + 2_000 });
+    expect(result).toMatchObject({ refused: false, _meta: { status: "failed" } });
+    expect(result.legacyOnly).toBeUndefined();
+  });
+
+  it("does not offer legacy TLS to addresses that never answered at TLS level", async () => {
+    const probed: string[] = [];
+    for (const code of ["ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH"]) {
+      await collectTls("example.com", ["1.1.1.1"], { connect: modernRejected(code, "accept", probed), now, deadline: Date.now() + 2_000 });
+    }
+    expect(probed).toEqual([]);
+  });
+
   it("can skip the legacy probe", async () => {
     const result = await collectTls("example.com", ["1.1.1.1"], { connect: connector("accept"), now, deadline: Date.now() + 2_000, legacyProbe: false });
     expect(result.legacyProtocols).toBeNull();
+  });
+});
+
+describe("TLS reachability from the inspector", () => {
+  const now = Date.parse("2026-06-01T00:00:00Z");
+  /** Fails each address with its queued codes, in order, then completes a valid handshake. */
+  const scripted = (plan: Record<string, string[]>, handshakes: string[] = []): TlsConnector => ((options) => {
+    const address = String(options.host);
+    const socket = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    socket.destroy = () => undefined;
+    socket.setTimeout = () => undefined;
+    const code = options.maxVersion === "TLSv1.1" ? "EPROTO" : plan[address]?.shift();
+    if (code) {
+      queueMicrotask(() => socket.emit("error", Object.assign(new Error(code), { code })));
+    } else {
+      handshakes.push(address);
+      Object.assign(socket, {
+        authorized: true,
+        authorizationError: null,
+        getProtocol: () => "TLSv1.3",
+        getPeerCertificate: () => ({ subject: { CN: "example.com" }, issuer: { CN: "Example CA" }, subjectaltname: "DNS:example.com", valid_from: "Jan 01 00:00:00 2026 GMT", valid_to: "Jan 01 00:00:00 2027 GMT", fingerprint256: "AA:BB" }),
+      });
+      queueMicrotask(() => socket.emit("secureConnect"));
+    }
+    return socket as unknown as ReturnType<typeof tls.connect>;
+  }) as TlsConnector;
+
+  it("does not call a report partial for IPv6 addresses the inspector has no route to", async () => {
+    const result = await collectTls("example.com", ["1.1.1.1", "2606:4700::1"], { connect: scripted({ "2606:4700::1": ["ENETUNREACH"] }), now, deadline: Date.now() + 2_000 });
+    expect(result._meta).toEqual({ status: "ok", errors: [] });
+    expect(result.endpoints).toContainEqual({ address: "2606:4700::1", error: "TLS probe failed (ENETUNREACH).", code: "ENETUNREACH" });
+  });
+
+  it("still reports an unreachable IPv4 address as incomplete evidence", async () => {
+    const result = await collectTls("example.com", ["1.1.1.1", "2.2.2.2"], { connect: scripted({ "2.2.2.2": ["EHOSTUNREACH"] }), now, deadline: Date.now() + 2_000 });
+    expect(result._meta).toMatchObject({ status: "partial" });
+  });
+
+  it("tries an address once more after a connection reset", async () => {
+    const handshakes: string[] = [];
+    const result = await collectTls("example.com", ["1.1.1.1"], { connect: scripted({ "1.1.1.1": ["ECONNRESET"] }, handshakes), now, deadline: Date.now() + 2_000 });
+    expect(result).toMatchObject({ address: "1.1.1.1", authorized: true, attempts: [] });
+    expect(handshakes).toEqual(["1.1.1.1"]);
+  });
+
+  it("gives up on an address after a second reset", async () => {
+    const result = await collectTls("example.com", ["1.1.1.1"], { connect: scripted({ "1.1.1.1": ["ECONNRESET", "ECONNRESET"] }), now, deadline: Date.now() + 2_000 });
+    expect(result._meta).toMatchObject({ status: "failed" });
   });
 });

@@ -37,3 +37,30 @@ describe("report insights", () => {
     expect(remediationChecklist({ ...demoInspection, findings: [] })).toContain("No actionable findings.");
   });
 });
+
+it("separates lost passes from resolved problems and tracks certificate changes", () => {
+  const after = { ...demoInspection, findings: demoInspection.findings.filter(item => item.id !== "http.hsts_strong"),
+    tls: { ...demoInspection.tls, validTo: "2030-01-01" } };
+  const diff = compareReports(demoInspection, after);
+  expect(diff.resolved).toEqual([]);
+  expect(diff.lost.map(item => item.id)).toEqual(["http.hsts_strong"]);
+  expect(diff.evidence).toContain("TLS · validTo");
+  expect(compareReports(after, demoInspection).passed).toHaveLength(1);
+  expect(hasChanges(compareReports(demoInspection, { ...demoInspection, tls: after.tls }))).toBe(true);
+});
+
+it("does not infer resolution from missing observations", () => {
+  const partial: InspectionResult = {
+    ...demoInspection, findings: [],
+    completeness: { ...demoInspection.completeness, status: "partial",
+      collectors: { ...demoInspection.completeness.collectors, http: "failed" } },
+  };
+  const diff = compareReports(demoInspection, partial);
+  expect(diff.lost.some(item => item.category === "http")).toBe(false);
+  expect(diff.resolved.some(item => item.category === "http")).toBe(false);
+});
+
+it("detects changed findings even when scores stay equal", () => {
+  const findings = demoInspection.findings.map(item => ({ ...item, summary: "Changed observation" }));
+  expect(compareReports(demoInspection, { ...demoInspection, findings }).changed).toHaveLength(findings.length);
+});

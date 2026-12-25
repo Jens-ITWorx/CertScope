@@ -98,6 +98,26 @@ describe("diagnostics", () => {
     expect(ids(baseDns, { authorized: false, authorizationError: "UNABLE_TO_VERIFY_LEAF_SIGNATURE", hostnameValid: true, daysRemaining: 90, _meta: okMeta }, baseHttp)).toContain("tls.verification");
   });
 
+  it("reports an expired chain certificate even though the leaf is still valid", () => {
+    for (const daysRemaining of [79, null]) {
+      const finding = evaluateDiagnostics(baseDns, { authorized: false, authorizationError: "CERT_HAS_EXPIRED", hostnameValid: true, validityDatesValid: true, daysRemaining, _meta: okMeta }, baseHttp)
+        .find((item) => item.id === "tls.verification");
+      expect(finding).toMatchObject({ severity: "critical", scoreImpact: -30 });
+    }
+  });
+
+  it("never leaves an untrusted certificate without a critical finding", () => {
+    for (const authorizationError of ["CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "SELF_SIGNED_CERT_IN_CHAIN", null])
+      for (const hostnameValid of [true, false, undefined])
+        for (const validityDatesValid of [true, false, undefined])
+          for (const notYetValid of [true, false, null])
+            for (const daysRemaining of [-3, 0, 10, 20, 90, null]) {
+              const evidence = { authorized: false, authorizationError, hostnameValid, validityDatesValid, notYetValid, daysRemaining, _meta: okMeta };
+              const critical = evaluateDiagnostics(baseDns, evidence, baseHttp).filter((finding) => finding.category === "tls" && finding.severity === "critical");
+              expect(critical.length, JSON.stringify(evidence)).toBeGreaterThan(0);
+            }
+  });
+
   it("reports malformed certificate validity dates without adding generic trust noise", () => {
     const found = ids(baseDns, { authorized: false, authorizationError: "CERT_INVALID", hostnameValid: true, validityDatesValid: false, _meta: okMeta }, baseHttp);
     expect(found).toContain("tls.validity_dates");
@@ -149,6 +169,18 @@ describe("diagnostics", () => {
     expect(findings).toContain("http.nosniff_invalid");
   });
 
+  it("reports a CSP that browsers cannot enforce, also when the rest of the headers is fine", () => {
+    const withCsp = (csp: string) => evaluateDiagnostics(baseDns, baseTls, { ...baseHttp, httpsChain: [{ status: 200, headers: { ...secureHeaders, "content-security-policy": csp } }] });
+    expect(withCsp("script-source 'self'").find((finding) => finding.id === "http.csp_invalid")).toMatchObject({ severity: "warning", scoreImpact: -6 });
+    expect(withCsp("default-src *; 'self'").map((finding) => finding.id)).toContain("http.csp_weak");
+    expect(withCsp("object-src 'none'; base-uri 'none'").map((finding) => finding.id)).not.toContain("http.csp_strong");
+  });
+
+  it("deducts an unusable HSTS header once", () => {
+    const findings = evaluateDiagnostics(baseDns, baseTls, { ...baseHttp, httpsChain: [{ status: 200, headers: { ...secureHeaders, "strict-transport-security": "max-age=abc" } }] });
+    expect(findings.filter((finding) => finding.id.startsWith("http.hsts_") && finding.scoreImpact < 0)).toHaveLength(1);
+  });
+
   it("does not require mail authentication for an explicit null MX", () => {
     const findings = ids({ mx: [{ exchange: ".", priority: 0 }], spf: [], dmarc: [], _meta: okMeta }, baseTls, baseHttp);
     expect(findings).not.toContain("dns.spf_missing");
@@ -193,9 +225,54 @@ describe("diagnostics", () => {
       expect(goods(baseDns, { ...baseTls, authorized: false }).map((finding) => finding.id)).not.toContain("tls.trusted");
     });
 
+    it("judges expiry by the certificate's own lifetime", () => {
+      const cert = (lifetimeDays: number, daysRemaining: number) => ({ ...baseTls, validityDatesValid: true, daysRemaining, validFrom: new Date(Date.UTC(2026, 0, 1)).toUTCString(), validTo: new Date(Date.UTC(2026, 0, 1 + lifetimeDays)).toUTCString() });
+      // A freshly issued 6-day certificate is healthy; a year-long one with 6 days left is not.
+      expect(ids(baseDns, cert(6, 5)).filter((id) => id.startsWith("tls."))).toEqual([]);
+      expect(goods(baseDns, cert(6, 5)).map((finding) => finding.id)).toContain("tls.trusted");
+      expect(ids(baseDns, cert(365, 6))).toContain("tls.expiry_critical");
+      expect(ids(baseDns, cert(47, 20))).not.toContain("tls.expiry_warning");
+      const overdue = evaluateDiagnostics(baseDns, cert(47, 10), baseHttp).find((finding) => finding.id === "tls.expiry_warning");
+      expect(overdue).toMatchObject({ severity: "warning", scoreImpact: -8, summary: expect.stringContaining("10 day(s) of the certificate's 47-day lifetime remain") });
+    });
+
     it("recognizes enforced mail authentication", () => {
       const dns = { mx: [{ exchange: "mail.example.com", priority: 10 }], spf: ["v=spf1 include:_spf.example.com -all"], dmarc: ["v=DMARC1; p=reject"], dmarcPosture: { status: "reject" }, _meta: okMeta };
       expect(goods(dns).map((finding) => finding.id)).toContain("dns.mail_auth_enforced");
+    });
+
+    it("counts an inherited DMARC policy as protection instead of a missing record", () => {
+      const inherited = { status: "reject", policy: "reject", subdomainPolicy: "reject", domain: "example.com", inherited: true };
+      const dns = { mx: [{ exchange: "mail.example.com", priority: 10 }], spf: ["v=spf1 -all"], dmarc: [], dmarcPosture: inherited, _meta: okMeta };
+      expect(ids(dns)).not.toContain("dns.dmarc_missing");
+      expect(goods(dns).find((finding) => finding.id === "dns.mail_auth_enforced")?.summary).toContain("inherited from example.com");
+    });
+
+    it("mentions an inherited monitor-only policy only for hosts that receive mail", () => {
+      const dmarcPosture = { status: "monitor", policy: "none", subdomainPolicy: "none", domain: "example.com", inherited: true, reason: "p=none monitors failures without enforcement." };
+      expect(ids({ ...baseDns, dmarcPosture })).not.toContain("dns.dmarc_monitor");
+      expect(ids({ ...baseDns, mx: [{ exchange: "mail.example.com", priority: 10 }], dmarcPosture })).toContain("dns.dmarc_monitor");
+    });
+
+    it("points out that sp=none leaves subdomains open", () => {
+      const dns = { ...baseDns, ns: ["ns1.example.net"], spf: ["v=spf1 -all"], dmarc: ["v=DMARC1; p=reject; sp=none"] };
+      expect(evaluateDiagnostics(dns, baseTls, baseHttp).find((finding) => finding.id === "dns.dmarc_subdomains")).toMatchObject({ severity: "info", scoreImpact: 0 });
+      expect(goods(dns).map((finding) => finding.id)).not.toContain("dns.no_mail_spoofing");
+      expect(ids({ ...dns, dmarc: ["v=DMARC1; p=reject"] })).not.toContain("dns.dmarc_subdomains");
+    });
+  });
+
+  describe("aliases", () => {
+    const target = { mx: [{ exchange: "mail.target.example", priority: 10 }], ns: ["ns1.target.example"], spf: ["v=spf1 +all", "v=spf1 -all"], dmarc: [], dnssec: { status: "unsigned" }, _meta: okMeta };
+    const dnsIds = (dns: Record<string, unknown>) => ids(dns).filter((id) => id.startsWith("dns."));
+
+    it("does not judge a CNAME by the mail and zone records of its target", () => {
+      expect(dnsIds(target)).toEqual(expect.arrayContaining(["dns.dmarc_missing", "dns.spf_multiple", "dns.dnssec_unsigned"]));
+      expect(dnsIds({ ...target, cname: ["target.example"] })).toEqual([]);
+    });
+
+    it("stays silent when the alias lookup itself failed", () => {
+      expect(dnsIds({ ...target, _meta: { status: "partial", errors: [{ probe: "CNAME", message: "timeout" }] } })).toEqual([]);
     });
   });
 
@@ -268,6 +345,15 @@ describe("transport, key, CAA, SPF-limit, MTA-STS and cookie rules", () => {
     expect(byId(evaluateDiagnostics({ ...mailDns, caa: { status: "absent", issue: [] } }, tls, http), "dns.caa_missing")).toMatchObject({ severity: "info", scoreImpact: 0 });
     expect(byId(evaluateDiagnostics({ ...mailDns, caa: { status: "present", domain: "example.com", issue: ["letsencrypt.org"] } }, tls, http), "dns.caa_present")?.summary).toContain("letsencrypt.org");
     expect(byId(evaluateDiagnostics({ ...mailDns, caa: { status: "unknown", issue: [] } }, tls, http), "dns.caa_missing")).toBeUndefined();
+  });
+
+  it("reads what a CAA policy actually permits", () => {
+    const caa = (issue: string[]) => evaluateDiagnostics({ ...mailDns, caa: { status: "present", domain: "example.com", issue } }, tls, http);
+    expect(byId(caa([";"]), "dns.caa_present")?.summary).toContain("No public CA may issue");
+    expect(byId(caa([";", "letsencrypt.org; accounturi=https://x"]), "dns.caa_present")?.summary).toContain("Only letsencrypt.org");
+    // Only iodef or issuewild records: any CA may still issue for the host.
+    expect(byId(caa([]), "dns.caa_present")).toBeUndefined();
+    expect(byId(caa([]), "dns.caa_missing")?.summary).toContain("no issue property");
   });
 
   it("deducts only when the SPF lookup limit is demonstrably exceeded", () => {

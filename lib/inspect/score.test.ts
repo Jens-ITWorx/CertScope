@@ -20,6 +20,8 @@ describe("score", () => {
       cap: null,
       deductions: 20,
       categories: { dns: 82, tls: 80, http: 78 },
+      provisional: false,
+      unassessed: [],
     });
   });
 
@@ -30,6 +32,8 @@ describe("score", () => {
       cap: null,
       deductions: 5,
       categories: { dns: 100, tls: 94, http: 92 },
+      provisional: false,
+      unassessed: [],
     });
   });
 
@@ -40,7 +44,14 @@ describe("score", () => {
       cap: null,
       deductions: 100,
       categories: { dns: 0, tls: 0, http: 0 },
+      provisional: false,
+      unassessed: [],
     });
+  });
+
+  it("names categories without evidence instead of passing them off as perfect", () => {
+    expect(score([], { dns: "ok", tls: "failed", http: "failed" })).toMatchObject({ overall: 100, provisional: true, unassessed: ["tls", "http"] });
+    expect(score([], { dns: "partial", tls: "ok", http: "ok" })).toMatchObject({ provisional: true, unassessed: [] });
   });
 
   it("ignores positive or non-finite score impacts", () => {

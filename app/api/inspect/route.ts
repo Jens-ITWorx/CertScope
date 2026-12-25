@@ -38,6 +38,14 @@ export function isCrossSiteBrowserRequest(headers: { get(name: string): string |
   return site !== undefined && site !== "same-origin" && site !== "none";
 }
 
+/**
+ * Without this, Next.js answers HEAD by running GET: a full outbound inspection
+ * whose report is thrown away, at the cost of an inspection slot and budget.
+ */
+export function HEAD() {
+  return new Response(null, { status: 405, headers: { Allow: "GET", "Cache-Control": "no-store" } });
+}
+
 export async function GET(request: NextRequest) {
   if (isCrossSiteBrowserRequest(request.headers)) {
     recordOutcome("cross_site");

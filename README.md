@@ -12,7 +12,7 @@ Choose **Load demo** to inspect `portfolio-demo.invalid` without making a networ
 
 ![CertScope HTTP evidence tab showing response headers and their posture grades](docs/assets/certscope-http-evidence.png)
 
-Screenshots show CertScope 1.1.2 with the bundled example data.
+Screenshots show CertScope with the bundled example data.
 
 ## What you can inspect
 
@@ -22,7 +22,7 @@ Screenshots show CertScope 1.1.2 with the bundled example data.
 | TLS | Certificate identity, hostname coverage, validity, trust and observed endpoints |
 | HTTP | Redirect chain, terminal response and browser security headers |
 
-Coverage is reported separately from the score. Errors and unavailable checks stay visible in the report. You can export the result as JSON or Markdown.
+Coverage is reported separately from the score. Errors and unavailable checks stay visible in the report, and the JSON export marks a score that rests on incomplete evidence. You can export the result as JSON or Markdown.
 
 ## Run locally
 
@@ -48,3 +48,7 @@ Open [localhost:1251](http://localhost:1251). For a public installation, review 
 - [Scoring and evidence coverage](docs/SCORING.md)
 - [App structure and collectors](docs/ARCHITECTURE.md)
 - [Security policy](SECURITY.md)
+
+## License
+
+CertScope is released under the [MIT License](LICENSE).

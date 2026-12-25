@@ -19,13 +19,14 @@ export const demoInspection: InspectionResult = {
     },
     a: ["203.0.113.42"],
     aaaa: [],
+    cname: [],
     mx: [{ exchange: "mail.portfolio-demo.invalid", priority: 10 }],
     ns: ["ns1.example.net", "ns2.example.net"],
     txt: ["v=spf1 include:_spf.example.net -all"],
     spf: ["v=spf1 include:_spf.example.net -all"],
     dmarc: ["v=DMARC1; p=none; rua=mailto:dmarc@example.net"],
     spfPosture: { status: "hardfail", allQualifier: "-", record: "v=spf1 include:_spf.example.net -all", reason: "The terminal -all mechanism rejects unauthorized senders." },
-    dmarcPosture: { status: "monitor", policy: "none", pct: 100, record: "v=DMARC1; p=none; rua=mailto:dmarc@example.net", reason: "p=none monitors failures without enforcement." },
+    dmarcPosture: { status: "monitor", policy: "none", subdomainPolicy: "none", pct: 100, record: "v=DMARC1; p=none; rua=mailto:dmarc@example.net", domain: "portfolio-demo.invalid", inherited: false, reason: "p=none monitors failures without enforcement." },
     _meta: { status: "ok", partial: false, errors: [] },
   },
   tls: {
@@ -85,9 +86,10 @@ export const demoInspection: InspectionResult = {
       "category": "dns",
       "severity": "info",
       "title": "DMARC is not fully enforcing",
-      "summary": "DMARC uses p=none, so failing mail is monitored rather than rejected or quarantined.",
+      "summary": "Failing mail is not rejected or quarantined: p=none monitors failures without enforcement.",
       "evidence": [
-        "dns.dmarc"
+        "dns.dmarc",
+        "dns.dmarcPosture"
       ],
       "remediation": "Move to quarantine or reject after validating legitimate senders.",
       "scoreImpact": 0
@@ -141,5 +143,5 @@ export const demoInspection: InspectionResult = {
       "scoreImpact": 0
     }
   ],
-  score: { overall: 98, uncapped: 98, cap: null, deductions: 2, categories: { dns: 100, tls: 100, http: 94 } },
+  score: { overall: 98, uncapped: 98, cap: null, deductions: 2, categories: { dns: 100, tls: 100, http: 94 }, provisional: false, unassessed: [] },
 };

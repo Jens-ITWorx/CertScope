@@ -47,6 +47,8 @@ export interface TlsEvidence {
   certificatesIdentical?: boolean | null;
   invalidEndpoints?: string[];
   legacyProtocols?: LegacyProtocolResult | null;
+  /** True when no modern handshake succeeded but a TLS 1.0/1.1-only one did. */
+  legacyOnly?: boolean;
   refused?: boolean;
   error?: string;
   _meta?: CollectorMetaEvidence;
@@ -83,9 +85,9 @@ export interface HttpEvidence {
  * Field lists checked against the types at compile time (both directions), so
  * evidence pointers in findings can be validated by a test.
  */
-export const TLS_EVIDENCE_FIELDS = ["address", "protocol", "cipher", "alpn", "key", "chain", "authorized", "authorizationError", "hostnameValid", "hostnameError", "subject", "issuer", "subjectaltname", "validFrom", "validTo", "validityDatesValid", "daysRemaining", "notYetValid", "fingerprint256", "attempts", "endpoints", "endpointsCompared", "certificatesIdentical", "invalidEndpoints", "legacyProtocols", "refused", "error", "_meta"] as const satisfies ReadonlyArray<keyof TlsEvidence>;
+export const TLS_EVIDENCE_FIELDS = ["address", "protocol", "cipher", "alpn", "key", "chain", "authorized", "authorizationError", "hostnameValid", "hostnameError", "subject", "issuer", "subjectaltname", "validFrom", "validTo", "validityDatesValid", "daysRemaining", "notYetValid", "fingerprint256", "attempts", "endpoints", "endpointsCompared", "certificatesIdentical", "invalidEndpoints", "legacyProtocols", "legacyOnly", "refused", "error", "_meta"] as const satisfies ReadonlyArray<keyof TlsEvidence>;
 export const HTTP_EVIDENCE_FIELDS = ["http", "httpRedirectsToHttps", "httpRedirectTarget", "httpsChain", "httpsDowngrade", "finalUrl", "_meta"] as const satisfies ReadonlyArray<keyof HttpEvidence>;
-export const DNS_EVIDENCE_FIELDS = ["addresses", "families", "a", "aaaa", "mx", "ns", "txt", "spf", "spfLookups", "dmarc", "caa", "dnssec", "mtaSts", "tlsRpt", "spfPosture", "dmarcPosture", "_meta"] as const satisfies ReadonlyArray<keyof DnsCollection>;
+export const DNS_EVIDENCE_FIELDS = ["addresses", "families", "a", "aaaa", "cname", "mx", "ns", "txt", "spf", "spfLookups", "dmarc", "caa", "dnssec", "mtaSts", "tlsRpt", "spfPosture", "dmarcPosture", "_meta"] as const satisfies ReadonlyArray<keyof DnsCollection>;
 type Exhaustive<T extends never> = T;
 export type EvidenceFieldListsAreExhaustive = [
   Exhaustive<Exclude<keyof TlsEvidence, (typeof TLS_EVIDENCE_FIELDS)[number]>>,

@@ -9,7 +9,7 @@ const report = { ...demoInspection, host: "example.com" };
 const { inspectMock } = vi.hoisted(() => ({ inspectMock: vi.fn() }));
 vi.mock("@/lib/inspect/inspect", () => ({ inspectHost: inspectMock }));
 
-import { classifyInspectionError, GET } from "./route";
+import { classifyInspectionError, GET, HEAD } from "./route";
 
 function request(host = "example.com", headers: Record<string, string> = {}) {
   return new NextRequest("http://localhost/api/inspect?host=" + encodeURIComponent(host), { headers });
@@ -24,6 +24,13 @@ describe("GET /api/inspect error classification", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual(report);
+  });
+
+  it("answers HEAD without running an inspection", () => {
+    const response = HEAD();
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("GET");
+    expect(inspectMock).not.toHaveBeenCalled();
   });
 
   it("maps user input and resolution policy errors to client errors", async () => {

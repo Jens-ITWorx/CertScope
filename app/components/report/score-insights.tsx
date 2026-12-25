@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { compareReports, hasChanges, scoreBreakdown } from "@/lib/inspect/report-insights";
 import type { InspectionResult } from "@/lib/inspect/types";
 
@@ -35,7 +36,13 @@ export function ScoreBreakdown({ result }: { result: InspectionResult }) {
 
 /** Summarizes what changed since the previous inspection of the same host in this tab. */
 export function ReportChanges({ previous, current }: { previous: InspectionResult; current: InspectionResult }) {
-  const comparison = compareReports(previous, current);
+  const comparison = useMemo(() => compareReports(previous, current), [previous, current]);
+  const details = <>
+    {comparison.lost.length > 0 && <p className="negative">No longer passing: {comparison.lost.map(item => item.title).join(", ")}</p>}
+    {comparison.passed.length > 0 && <p className="positive">Now passing: {comparison.passed.map(item => item.title).join(", ")}</p>}
+    {comparison.changed.length > 0 && <p>Changed findings: {comparison.changed.map(item => item.title).join(", ")}</p>}
+    {comparison.evidence.length > 0 && <p>Changed evidence: {comparison.evidence.join(", ")}</p>}
+  </>;
   if (previous.completeness.status !== "complete" || current.completeness.status !== "complete") {
     const observed = comparison.added.filter((finding) => current.completeness.collectors[finding.category] !== "failed");
     const resolved = comparison.resolved.filter((finding) => current.completeness.collectors[finding.category] === "ok");
@@ -44,16 +51,18 @@ export function ReportChanges({ previous, current }: { previous: InspectionResul
       <p>At least one inspection has incomplete coverage. Score changes cannot be reliably compared.</p>
       {resolved.length > 0 && <p>Resolved: {resolved.map((finding) => finding.title).join(", ")}</p>}
       {observed.length > 0 && <p>New observations: {observed.map((finding) => finding.title).join(", ")}</p>}
+      {details}
     </section>;
   }
   if (!hasChanges(comparison)) {
-    return <section className="report-changes unchanged" aria-label="Changes since previous inspection"><strong>No changes since the previous inspection</strong><span>Score and findings are identical to the report from {new Date(previous.inspectedAt).toLocaleTimeString()}.</span></section>;
+    return <section className="report-changes unchanged" aria-label="Changes since previous inspection"><strong>No changes in compared fields</strong><span>Score and compared findings match the report from {new Date(previous.inspectedAt).toLocaleTimeString()}.</span></section>;
   }
   return <section className="report-changes" aria-label="Changes since previous inspection">
     <strong>Changes since the previous inspection</strong>
     <p>Overall <b className={comparison.overallDelta >= 0 ? "positive" : "negative"}>{signed(comparison.overallDelta)}</b>
       {(["dns", "tls", "http"] as const).filter((category) => comparison.categoryDeltas[category] !== 0).map((category) => <span key={category}> · {category.toUpperCase()} <b className={comparison.categoryDeltas[category] >= 0 ? "positive" : "negative"}>{signed(comparison.categoryDeltas[category])}</b></span>)}
     </p>
+    {details}
     {comparison.resolved.length > 0 && <p>Resolved: {comparison.resolved.map((finding) => finding.title).join(", ")}</p>}
     {comparison.added.length > 0 && <p>New: {comparison.added.map((finding) => finding.title).join(", ")}</p>}
   </section>;

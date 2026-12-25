@@ -1,4 +1,4 @@
-import type { Category, Finding, InspectionScore, ScoreCap } from "./types";
+import type { Category, CollectorStatus, Finding, InspectionScore, ScoreCap } from "./types";
 
 const CATEGORY_ORDER: Category[] = ["dns", "tls", "http"];
 
@@ -27,8 +27,12 @@ function scoreCap(findings: Finding[]): ScoreCap | null {
  * one category's findings from being charged again against the global score.
  * Critical findings then cap the overall score so an average can never hide
  * them; the cap is reported with the finding that triggered it.
+ *
+ * A failed collector leaves its category at 100 because nothing was observed.
+ * `provisional` and `unassessed` say so in the score itself, so a consumer that
+ * reads only this object does not mistake missing evidence for a perfect result.
  */
-export function score(findings: Finding[]): InspectionScore {
+export function score(findings: Finding[], collectors: Record<Category, CollectorStatus> = { dns: "ok", tls: "ok", http: "ok" }): InspectionScore {
   const categories: Record<Category, number> = { dns: 100, tls: 100, http: 100 };
   for (const finding of findings) {
     const impact = Number.isFinite(finding.scoreImpact) ? Math.min(0, finding.scoreImpact) : 0;
@@ -39,5 +43,7 @@ export function score(findings: Finding[]): InspectionScore {
   const candidate = scoreCap(findings);
   const cap = candidate && candidate.limit < uncapped ? candidate : null;
   const overall = cap ? cap.limit : uncapped;
-  return { overall, uncapped, cap, deductions: 100 - overall, categories };
+  const unassessed = CATEGORY_ORDER.filter((category) => collectors[category] === "failed");
+  const provisional = CATEGORY_ORDER.some((category) => collectors[category] !== "ok");
+  return { overall, uncapped, cap, deductions: 100 - overall, categories, provisional, unassessed };
 }

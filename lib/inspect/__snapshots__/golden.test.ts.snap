@@ -1,5 +1,27 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
+exports[`golden inspection scenarios > TLS 1.0-only server: an observed critical failure, not missing evidence 1`] = `
+{
+  "cap": "tls.legacy_only",
+  "categories": {
+    "dns": 100,
+    "http": 100,
+    "tls": 50,
+  },
+  "passed": [
+    "dns.caa_present",
+    "dns.mail_auth_enforced",
+    "http.https_redirect",
+  ],
+  "problems": [
+    "tls.legacy_only",
+    "collector.http_partial",
+    "collector.tls_partial",
+  ],
+  "score": 49,
+}
+`;
+
 exports[`golden inspection scenarios > expired certificate: critical, capped and no praise for the certificate 1`] = `
 {
   "cap": "tls.expired",
@@ -18,6 +40,29 @@ exports[`golden inspection scenarios > expired certificate: critical, capped and
   ],
   "problems": [
     "tls.expired",
+  ],
+  "score": 49,
+}
+`;
+
+exports[`golden inspection scenarios > expired intermediate behind a valid leaf: critical and capped, never a perfect score 1`] = `
+{
+  "cap": "tls.verification",
+  "categories": {
+    "dns": 100,
+    "http": 100,
+    "tls": 70,
+  },
+  "passed": [
+    "dns.caa_present",
+    "dns.mail_auth_enforced",
+    "http.csp_strong",
+    "http.hsts_strong",
+    "http.https_redirect",
+    "tls.modern_transport",
+  ],
+  "problems": [
+    "tls.verification",
   ],
   "score": 49,
 }

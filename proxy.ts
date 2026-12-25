@@ -36,13 +36,7 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: [
-    {
-      source: "/((?!api|_next/static|_next/image|favicon.ico|icon.svg|dockerman-icon.png).*)",
-      missing: [
-        { type: "header", key: "next-router-prefetch" },
-        { type: "header", key: "purpose", value: "prefetch" },
-      ],
-    },
-  ],
+  // Prefetches get the policy too: a browser may show a prefetched page as is,
+  // and request headers must not decide whether a page has a CSP.
+  matcher: ["/((?!api|_next/static|_next/image|favicon.ico|icon.svg|dockerman-icon.png).*)"],
 };
