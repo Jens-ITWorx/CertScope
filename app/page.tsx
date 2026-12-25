@@ -163,7 +163,7 @@ export default function Home() {
         ? <span className="inspector-wordmark">CertScope</span>
         : <h1 className="inspector-wordmark">CertScope</h1>}</Link>
       <div className="product-context inspector-context">Domain posture inspector</div>
-      <div className="topbar-right"><span className="version-chip">v{CERTSCOPE_VERSION}</span><a className="repo-link" href="https://gitea.itworx.tech/Jens/CertScope-Public" target="_blank" rel="noreferrer">Public source</a></div>
+      <div className="topbar-right"><span className="version-chip">v{CERTSCOPE_VERSION}</span><a className="repo-link" href="https://github.com/Jens-ITWorx/CertScope" target="_blank" rel="noreferrer">Public source</a></div>
     </header>
 
     <main className="cert-main">
